@@ -1,0 +1,6 @@
+/target
+
+# Claude Code local state
+.claude/settings.local.json
+.unlazy/
+.unlazy-hook-state.json
