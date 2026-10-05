@@ -150,6 +150,9 @@ async fn run(
         cache_size: if mode.cache { 10_000 } else { 0 },
         ..Config::default()
     };
+    // With logging on, also attach a live-feed viewer that never reads, the
+    // worst case for the dashboard's feed: it must not slow DNS down.
+    let _stalled_viewer = mode.logging.then(|| logger.subscribe());
     let server = Server::bind(&config, LiveBlocklist::default(), logger.clone()).await?;
     let addr = server.local_addr()?;
     let task = tokio::spawn(server.run());

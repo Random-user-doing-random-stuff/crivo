@@ -3,6 +3,7 @@
   import DeviceView from './lib/DeviceView.svelte'
   import Devices from './lib/Devices.svelte'
   import ListsView from './lib/ListsView.svelte'
+  import LiveView from './lib/LiveView.svelte'
   import Login from './lib/Login.svelte'
   import Overview from './lib/Overview.svelte'
   import { parseRoute, ranges, session, view } from './lib/session.svelte'
@@ -51,6 +52,7 @@
 
   const tabs = [
     { page: 'overview', href: '#/', label: 'Overview' },
+    { page: 'live', href: '#/live', label: 'Live' },
     { page: 'devices', href: '#/devices', label: 'Devices' },
     { page: 'lists', href: '#/lists', label: 'Lists' },
   ] as const
@@ -84,13 +86,18 @@
           </svg>
           <span class="sr-only">{themeLabel[theme]}</span>
         </button>
-        <button class="btn ghost small" onclick={logout}>Sign out</button>
+        <button class="btn ghost small" onclick={logout} title="Sign out">
+          <svg class="icon-sm" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />
+          </svg>
+          <span class="label-lg">Sign out</span>
+        </button>
       </div>
     </div>
   </header>
 
   <main>
-    {#if route.page !== 'lists'}
+    {#if route.page !== 'lists' && route.page !== 'live'}
       <div class="filters" role="group" aria-label="Time range">
         {#each ranges as r (r.hours)}
           <button class:selected={view.hours === r.hours} aria-pressed={view.hours === r.hours} onclick={() => (view.hours = r.hours)}>
@@ -102,6 +109,8 @@
 
     {#if route.page === 'overview'}
       <Overview />
+    {:else if route.page === 'live'}
+      <LiveView />
     {:else if route.page === 'devices'}
       <Devices />
     {:else if route.page === 'device'}
@@ -199,15 +208,34 @@
     color: var(--text);
     box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
   }
+  .icon-sm {
+    display: none;
+  }
   @media (max-width: 560px) {
+    .icon-sm {
+      display: block;
+    }
+    .label-lg {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+    }
     .bar {
-      gap: 12px;
+      gap: 8px;
     }
     .brand span {
       display: none;
     }
     nav a {
-      padding: 0 8px;
+      padding: 0 6px;
+    }
+    nav {
+      gap: 0;
+    }
+    .end :global(.btn) {
+      padding: 0 6px;
     }
   }
 </style>

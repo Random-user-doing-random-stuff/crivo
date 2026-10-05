@@ -8,6 +8,10 @@
 //!
 //! Individual queries are kept for `retention_days`. Older rows are rolled up
 //! into per-day counts and then deleted.
+//!
+//! The same entries also go to a live feed for the dashboard: a broadcast
+//! channel that is only fed while someone is watching, and that drops old
+//! entries for a viewer who falls behind instead of waiting for them.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -19,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, params};
+use serde::Serialize;
+use tokio::sync::broadcast;
 use tracing::{error, warn};
 
 /// Entries that can wait in the channel before new ones are dropped.
@@ -31,6 +37,8 @@ const IDLE_WAKEUP: Duration = Duration::from_secs(1);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const DAY_MS: i64 = 86_400_000;
 const SCHEMA_VERSION: i32 = 2;
+/// Entries a live-feed viewer can fall behind by before missing some.
+const FEED_CAPACITY: usize = 1_024;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS queries (
@@ -73,8 +81,10 @@ const SCHEMA: &str = "
     );
 ";
 
-/// What happened to a query. Stored as its number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What happened to a query. Stored as its number; sent to the live feed
+/// by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Forwarded = 0,
     Cached = 1,
@@ -83,7 +93,7 @@ pub enum Outcome {
     Failed = 3,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QueryLog {
     /// Unix time in milliseconds.
     pub time: i64,
@@ -102,10 +112,21 @@ pub fn now_ms() -> i64 {
 }
 
 /// The sending side. Cheap to clone; `record` never blocks.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Logger {
     tx: Option<SyncSender<QueryLog>>,
     dropped: Arc<AtomicU64>,
+    feed: broadcast::Sender<QueryLog>,
+}
+
+impl Default for Logger {
+    fn default() -> Self {
+        Self {
+            tx: None,
+            dropped: Arc::default(),
+            feed: broadcast::channel(FEED_CAPACITY).0,
+        }
+    }
 }
 
 impl Logger {
@@ -127,10 +148,21 @@ impl Logger {
         Ok(Self {
             tx: Some(tx),
             dropped,
+            ..Self::default()
         })
     }
 
+    /// Live entries from now on, for the dashboard's feed.
+    pub fn subscribe(&self) -> broadcast::Receiver<QueryLog> {
+        self.feed.subscribe()
+    }
+
     pub fn record(&self, entry: QueryLog) {
+        // Nobody watching: skip the clone. `send` never waits; a viewer that
+        // is behind just misses entries.
+        if self.feed.receiver_count() > 0 {
+            let _ = self.feed.send(entry.clone());
+        }
         let Some(tx) = &self.tx else {
             return;
         };
@@ -424,7 +456,7 @@ mod tests {
         let (tx, _rx) = sync_channel(1);
         let logger = Logger {
             tx: Some(tx),
-            dropped: Arc::default(),
+            ..Logger::default()
         };
         let start = Instant::now();
         for i in 0..100 {
@@ -434,6 +466,39 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_millis(100),
             "record must never wait"
+        );
+    }
+
+    #[test]
+    fn feed_reaches_subscribers_and_never_blocks_on_slow_ones() {
+        let logger = Logger::disabled();
+        logger.record(entry(0, "before.example", Outcome::Forwarded));
+        let mut fast = logger.subscribe();
+        let mut stalled = logger.subscribe();
+        let start = Instant::now();
+        for i in 0..5_000 {
+            logger.record(entry(i, "ads.example", Outcome::Blocked));
+            if i == 0 {
+                let first = fast.try_recv().unwrap();
+                assert_eq!(
+                    first.domain, "ads.example",
+                    "only entries after subscribing"
+                );
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "record must never wait"
+        );
+        // The viewer that never read has missed the oldest entries.
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let json = serde_json::to_string(&entry(5, "x.example", Outcome::Cached)).unwrap();
+        assert!(
+            json.contains(r#""outcome":"cached""#) && json.contains(r#""client":"192.168.1.20""#),
+            "{json}"
         );
     }
 

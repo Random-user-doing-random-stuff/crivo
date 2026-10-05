@@ -190,3 +190,24 @@ after a test caught an HTML page being parsed as a list.
 **Statistics** are plain SQL over the `queries` table, in `stats.rs`, tested
 against a seeded database. Hourly (or six-hourly) buckets are filled in with
 zeros on the Rust side, so charts never skip empty hours.
+
+## Live feed
+
+The Live page is fed by `GET /api/feed`, a Server-Sent Events stream: one
+`query` event per answered query, as JSON. SSE fits a one-way feed. It is
+plain HTTP, the browser's `EventSource` reconnects by itself, and axum
+supports it with no extra crates.
+
+The feed hangs off the same `Logger` that writes to SQLite. `Logger::record`
+also sends each entry to a `tokio::sync::broadcast` channel holding the last
+1,024 entries:
+
+- **Nobody watching costs nothing.** The entry is only cloned and sent when
+  at least one viewer is subscribed.
+- **A slow viewer can't slow DNS down.** `broadcast::send` never waits. A
+  viewer that falls more than 1,024 entries behind skips ahead and receives a
+  `missed` event with the count. The load test runs with a viewer that never
+  reads at all, and latency stays the same.
+- **The stream follows the login.** It is behind the session check like
+  every other API route, and it ends at the next event after the session
+  ends, so logging out stops the feed.

@@ -13,6 +13,7 @@ export const view = $state({ hours: 24 as number })
 
 export type Route =
   | { page: 'overview' }
+  | { page: 'live' }
   | { page: 'devices' }
   | { page: 'device'; client: string }
   | { page: 'lists' }
@@ -21,6 +22,7 @@ export function parseRoute(hash: string): Route {
   const [page, arg] = hash.replace(/^#\/?/, '').split('/')
   if (page === 'devices' && arg) return { page: 'device', client: decodeURIComponent(arg) }
   if (page === 'devices') return { page: 'devices' }
+  if (page === 'live') return { page: 'live' }
   if (page === 'lists') return { page: 'lists' }
   return { page: 'overview' }
 }
