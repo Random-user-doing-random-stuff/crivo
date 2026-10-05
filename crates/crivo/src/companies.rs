@@ -3,9 +3,14 @@
 //! Sources, later ones taking precedence:
 //! 1. A small built-in list (our own) of app and smart-TV trackers that
 //!    DuckDuckGo's lists don't cover.
-//! 2. DuckDuckGo's web tracker list: domain -> entity -> display name.
-//! 3. DuckDuckGo's app tracker list: domain -> owner. Its entities also
-//!    record what each company's trackers collect ("signals").
+//! 2. DuckDuckGo's web tracker list.
+//! 3. DuckDuckGo's app tracker list, whose entities also record what each
+//!    company's trackers collect ("signals").
+//!
+//! Only trackers DuckDuckGo blocks by default count. Its lists also describe
+//! domains it deliberately lets through, such as `youtube.com` or CDNs
+//! (`"default": "ignore"`); counting those would call ordinary browsing
+//! "tracking".
 //!
 //! DuckDuckGo's lists are licensed CC BY-NC-SA 4.0. They are downloaded at
 //! runtime, never stored in this repository, and credited in the dashboard.
@@ -77,27 +82,21 @@ impl Companies {
     /// The built-in list plus DuckDuckGo's web list and, if given, its app list.
     pub fn with_duckduckgo(web: &[u8], app: Option<&[u8]>) -> anyhow::Result<Self> {
         let mut companies = Self::builtin();
-        let web: WebList =
+        let web: TrackerList =
             serde_json::from_slice(web).context("reading DuckDuckGo's web tracker list")?;
-        for (domain, entity) in web.domains {
-            let display = web
-                .entities
-                .get(&entity)
-                .and_then(|e| e.display_name.as_deref())
-                .unwrap_or(&entity);
-            companies
-                .by_domain
-                .insert(domain.to_ascii_lowercase(), parent(display).to_string());
+        for (domain, tracker) in web.trackers.iter().filter(|(_, t)| t.blocks()) {
+            companies.by_domain.insert(
+                domain.to_ascii_lowercase(),
+                tracker.owner.company().to_string(),
+            );
         }
         if let Some(app) = app {
-            let app: AppList =
+            let app: TrackerList =
                 serde_json::from_slice(app).context("reading DuckDuckGo's app tracker list")?;
             let mut collects: HashMap<String, BTreeSet<String>> = HashMap::new();
-            for (domain, tracker) in app.trackers {
-                let owner = tracker.owner;
-                let company =
-                    parent(owner.display_name.as_deref().unwrap_or(&owner.name)).to_string();
-                if let Some(entity) = app.entities.get(&owner.name) {
+            for (domain, tracker) in app.trackers.iter().filter(|(_, t)| t.blocks()) {
+                let company = tracker.owner.company().to_string();
+                if let Some(entity) = app.entities.get(&tracker.owner.name) {
                     collects
                         .entry(company.clone())
                         .or_default()
@@ -113,7 +112,7 @@ impl Companies {
                 .collect();
         }
         if companies.by_domain.len() <= BUILTIN.len() {
-            bail!("DuckDuckGo's tracker list contained no domains");
+            bail!("DuckDuckGo's tracker list contained no trackers");
         }
         companies.from_duckduckgo = true;
         Ok(companies)
@@ -161,31 +160,25 @@ fn parent(display: &str) -> &str {
         .unwrap_or(display)
 }
 
+/// The shape shared by DuckDuckGo's web and app lists.
 #[derive(Deserialize)]
-struct WebList {
+struct TrackerList {
     #[serde(default)]
-    domains: HashMap<String, String>,
+    trackers: HashMap<String, Tracker>,
     #[serde(default)]
-    entities: HashMap<String, WebEntity>,
+    entities: HashMap<String, Entity>,
 }
 
 #[derive(Deserialize)]
-struct WebEntity {
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AppList {
-    #[serde(default)]
-    trackers: HashMap<String, AppTracker>,
-    #[serde(default)]
-    entities: HashMap<String, AppEntity>,
-}
-
-#[derive(Deserialize)]
-struct AppTracker {
+struct Tracker {
     owner: Owner,
+    default: Option<String>,
+}
+
+impl Tracker {
+    fn blocks(&self) -> bool {
+        self.default.as_deref() == Some("block")
+    }
 }
 
 #[derive(Deserialize)]
@@ -195,8 +188,14 @@ struct Owner {
     display_name: Option<String>,
 }
 
+impl Owner {
+    fn company(&self) -> &str {
+        parent(self.display_name.as_deref().unwrap_or(&self.name))
+    }
+}
+
 #[derive(Deserialize)]
-struct AppEntity {
+struct Entity {
     #[serde(default)]
     signals: Vec<String>,
 }
@@ -302,27 +301,22 @@ mod tests {
 
     const WEB: &str = r#"{
         "readme": "ignored",
-        "trackers": {},
-        "domains": {
-            "doubleclick.net": "Google Ads",
-            "google-analytics.com": "Google Analytics",
-            "scorecardresearch.com": "comScore, Inc",
-            "facebook.com": "Facebook, Inc.",
-            "mixpanel.com": "Mixpanel, Inc."
+        "trackers": {
+            "doubleclick.net": { "owner": { "name": "Google LLC", "displayName": "Google Ads (Google)" }, "default": "block", "prevalence": 0.1 },
+            "google-analytics.com": { "owner": { "name": "Google LLC", "displayName": "Google Analytics (Google)" }, "default": "block" },
+            "scorecardresearch.com": { "owner": { "name": "comScore, Inc", "displayName": "comScore" }, "default": "block" },
+            "mixpanel.com": { "owner": { "name": "Mixpanel, Inc." }, "default": "block" },
+            "youtube.com": { "owner": { "name": "Google LLC", "displayName": "Youtube (Google)" }, "default": "ignore" }
         },
-        "entities": {
-            "Google Ads": { "displayName": "Google Ads (Google)", "prevalence": 0.1 },
-            "Google Analytics": { "displayName": "Google Analytics (Google)" },
-            "comScore, Inc": { "displayName": "comScore" },
-            "Facebook, Inc.": { "displayName": "Facebook" },
-            "Mixpanel, Inc.": {}
-        }
+        "domains": { "youtube.com": "Google LLC" },
+        "entities": {}
     }"#;
 
     const APP: &str = r#"{
         "trackers": {
             "graph.facebook.com": { "owner": { "name": "Facebook, Inc.", "displayName": "Facebook" }, "default": "block" },
-            "taboola.com": { "owner": { "name": "Taboola, Inc.", "displayName": "Taboola" } }
+            "taboola.com": { "owner": { "name": "Taboola, Inc.", "displayName": "Taboola" }, "default": "block" },
+            "gstatic.com": { "owner": { "name": "Google LLC", "displayName": "Google" }, "default": "ignore" }
         },
         "entities": {
             "Facebook, Inc.": { "score": 1, "signals": ["unique_identifier", "device_model", "unique_identifier"] }
@@ -357,6 +351,13 @@ mod tests {
     }
 
     #[test]
+    fn domains_duckduckgo_lets_through_are_not_trackers() {
+        let c = ddg();
+        assert_eq!(c.company("www.youtube.com"), None);
+        assert_eq!(c.company("fonts.gstatic.com"), None);
+    }
+
+    #[test]
     fn companies_from_the_app_list_and_what_they_collect() {
         let c = ddg();
         assert_eq!(c.company("cdn.taboola.com"), Some("Taboola"));
@@ -384,7 +385,7 @@ mod tests {
     #[test]
     fn bad_duckduckgo_data_is_rejected() {
         assert!(Companies::with_duckduckgo(b"not json", None).is_err());
-        assert!(Companies::with_duckduckgo(br#"{"domains": {}}"#, None).is_err());
+        assert!(Companies::with_duckduckgo(br#"{"trackers": {}}"#, None).is_err());
         assert!(Companies::with_duckduckgo(WEB.as_bytes(), Some(b"{not json")).is_err());
     }
 
