@@ -145,3 +145,48 @@ totals without keeping a full history of every lookup.
 single blocking thread anyway, so an async driver adds nothing, and the
 bundled SQLite keeps Crivo a single binary that cross-compiles to the
 Raspberry Pi without depending on the system's SQLite.
+
+## Dashboard
+
+The dashboard is an `axum` server inside the same process, on its own port.
+The Svelte frontend is compiled by Vite and embedded in the binary with
+`rust-embed`, so the Pi runs a single file and never needs Node.js. The UI is
+a small single-page app with hash routes (`#/devices/192.168.1.23`), so
+every view can be bookmarked and there's no server-side routing to keep in
+sync.
+
+**Authentication.** There is one admin password, and only its Argon2id hash
+(with a random salt) is stored, in the config file. `crivo hash-password`
+produces it without echoing the password. A successful login creates a random
+256-bit token, held in memory and sent as a cookie:
+
+- `HttpOnly`: page scripts can't read it, so an XSS bug couldn't steal it.
+- `SameSite=Strict`: the browser never sends it with requests started by
+  other sites. Together with the API only accepting JSON bodies, that blocks
+  cross-site request forgery.
+
+Failed logins are counted per client address. After five, that address is
+locked out for 15 minutes, which makes guessing impractical on top of
+Argon2's deliberate slowness. Password checks run on a blocking thread, so a
+login never stalls the server. Pages also send a strict Content Security
+Policy (`default-src 'self'`), so the browser only runs scripts served by
+Crivo itself.
+
+**Live list changes.** The server reads the blocklist through a
+`LiveBlocklist`: an `Arc<Blocklist>` behind a lock that is held only long
+enough to clone the `Arc`. When anything changes (a list is added, toggled or
+refreshed, or the allowlist is edited), Crivo builds a complete new
+`Blocklist` on a blocking thread and swaps it in. Queries in flight keep the
+snapshot they started with, and no query ever waits for a list to be parsed.
+
+**Lists by URL.** Downloads are capped at 64 MB and must contain at least one
+domain. The file is written to a temporary name and renamed into place, so a
+failed download never leaves a half-written list. A list whose download fails
+is kept, with the error shown, so it can be retried. Domains in lists must
+use hostname characters and have at least two labels: a stray word like
+`com` would otherwise block a whole top-level domain. That rule was added
+after a test caught an HTML page being parsed as a list.
+
+**Statistics** are plain SQL over the `queries` table, in `stats.rs`, tested
+against a seeded database. Hourly (or six-hourly) buckets are filled in with
+zeros on the Rust side, so charts never skip empty hours.

@@ -4,6 +4,8 @@ Crivo is a home network DNS filter written in Rust. It blocks trackers and ads
 and shows, per device, which trackers each device talks to and which
 companies are behind them.
 
+![Crivo dashboard overview](docs/screenshots/overview-light.png)
+
 *Crivo* is Portuguese for "sieve".
 
 ## How it differs from Pi-hole and AdGuard Home
@@ -21,7 +23,7 @@ companies are behind them.
 | 2 | Forwarding server | Done |
 | 3 | Blocking and cache | Done |
 | 4 | Storage | Done |
-| 5 | Dashboard | |
+| 5 | Dashboard (core complete) | Done |
 | 6 | Extras: live feed, company reports, DNS-over-TLS | |
 | 7 | Deploy on a Raspberry Pi | |
 
@@ -30,7 +32,9 @@ companies are behind them.
 ```
 crates/
   crivo-proto/   DNS message parser and serializer. Pure: no I/O.
-  crivo/         The server: UDP and TCP listeners, forwarding.
+  crivo/         The server: DNS over UDP/TCP, blocking, cache, query log,
+                 and the dashboard's JSON API.
+web/             Dashboard frontend (Svelte + TypeScript), embedded in the binary.
 crivo.toml       Working config for development.
 lists/           Starter blocklist.
 fuzz/            cargo-fuzz target for crivo-proto.
@@ -111,6 +115,51 @@ become an open resolver. On the LAN, use the machine's private address, such
 as `192.168.1.10:53`. It also refuses to run as root: port 53 is meant to be
 bound with `CAP_NET_BIND_SERVICE`.
 
+## Dashboard
+
+The dashboard shows what each device on the network looks up, what was
+blocked, and lets you manage blocklists, the allowlist and device names.
+Changes to lists apply immediately, without restarting.
+
+| | |
+|---|---|
+| ![Device detail](docs/screenshots/device-light.png) | ![Blocklists and allowlist](docs/screenshots/lists-light.png) |
+| ![Overview in dark mode](docs/screenshots/overview-dark.png) | ![Phone layout](docs/screenshots/phone-dark.png) |
+
+*Screenshots show generated demo data.*
+
+**Turn it on:**
+
+```sh
+cp crivo.toml crivo.local.toml          # crivo.local.toml is git-ignored
+cargo run --release -p crivo -- hash-password
+# paste the printed [dashboard] password_hash into crivo.local.toml
+cargo run --release -p crivo -- crivo.local.toml
+```
+
+Then open <http://127.0.0.1:8080>. The dashboard needs `database` to be set.
+
+- **Login:** one admin password, stored only as an Argon2id hash. Sessions use
+  a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie and last 7
+  days. After 5 wrong passwords, an address has to wait 15 minutes.
+- **Lists by URL:** paste the URL of any hosts-format or one-domain-per-line
+  list (for example [StevenBlack's](https://github.com/StevenBlack/hosts)).
+  Crivo downloads it, stores it next to the database and refreshes it daily.
+  Lists from `crivo.toml` are shown too, read-only.
+- Like DNS, the dashboard refuses to listen on public addresses.
+
+**Building the frontend.** The release binary embeds `web/dist`, so build the
+frontend first (Node.js is only needed at build time, never on the Pi):
+
+```sh
+cd web && npm ci && npm run build && cd ..
+cargo build --release -p crivo
+```
+
+For frontend development, run `npm run dev` in `web/` with Crivo running: Vite
+serves the UI with hot reload and forwards `/api` to the dashboard on port
+8080.
+
 ## crivo-proto
 
 `crivo-proto` turns bytes into a `Message` and back:
@@ -146,12 +195,13 @@ How it is tested:
 
 ## Development
 
-Requires Rust stable.
+Requires Rust stable, and Node.js for the dashboard frontend.
 
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+(cd web && npm run check && npm run build)
 ```
 
 Fuzzing needs a nightly toolchain, `cargo-fuzz` and a C++ compiler (on
