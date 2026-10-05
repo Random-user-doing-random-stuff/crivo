@@ -32,10 +32,15 @@ const TCP_IDLE: Duration = Duration::from_secs(10);
 /// TCP connections served at once. More are closed straight away, so one
 /// client can't use up the process's file descriptors and break DNS for
 /// everyone.
-pub const MAX_TCP_CONNECTIONS: usize = 128;
+pub const MAX_TCP_CONNECTIONS: usize = 64;
 /// UDP queries being answered at once (each forward needs its own socket).
 /// Queries beyond this are dropped; clients retry.
-const MAX_UDP_IN_FLIGHT: usize = 1024;
+///
+/// Worst case, the caps use 512 + 64 × 2 (client plus upstream connection)
+/// = 640 file descriptors, well under the usual default limit of 1,024 that
+/// systemd gives a service, leaving room for listeners, SQLite and the
+/// dashboard.
+const MAX_UDP_IN_FLIGHT: usize = 512;
 /// UDP payload limit for clients that do not advertise one with EDNS.
 const CLASSIC_UDP_LIMIT: usize = 512;
 /// TTL of blocked answers. Short, so unblocking a domain takes effect soon.
@@ -62,15 +67,7 @@ impl Server {
         blocklist: LiveBlocklist,
         logger: Logger,
     ) -> anyhow::Result<Self> {
-        let udp = UdpSocket::bind(config.listen)
-            .await
-            .with_context(|| format!("binding UDP {}", config.listen))?;
-        // Bind TCP to the port UDP actually got, so port 0 (used in tests)
-        // gives the same port for both.
-        let addr = udp.local_addr()?;
-        let tcp = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("binding TCP {addr}"))?;
+        let (udp, tcp) = bind_pair(config.listen).await?;
         Ok(Self {
             udp,
             tcp,
@@ -94,6 +91,28 @@ impl Server {
         let udp = serve_udp(Arc::new(self.udp), self.resolver.clone());
         let tcp = serve_tcp(self.tcp, self.resolver);
         tokio::join!(udp, tcp);
+    }
+}
+
+/// Binds UDP and TCP on the same port. With port 0 (used in tests), the OS
+/// picks a free UDP port that may already be taken for TCP, so try again
+/// with another one.
+async fn bind_pair(listen: SocketAddr) -> anyhow::Result<(UdpSocket, TcpListener)> {
+    let mut attempts = 0;
+    loop {
+        let udp = UdpSocket::bind(listen)
+            .await
+            .with_context(|| format!("binding UDP {listen}"))?;
+        let addr = udp.local_addr()?;
+        match TcpListener::bind(addr).await {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e)
+                if listen.port() == 0 && e.kind() == io::ErrorKind::AddrInUse && attempts < 20 =>
+            {
+                attempts += 1;
+            }
+            Err(e) => return Err(e).with_context(|| format!("binding TCP {addr}")),
+        }
     }
 }
 
@@ -285,7 +304,11 @@ impl Resolver {
         };
         match result {
             Ok((bytes, response)) => {
-                self.cache().insert(response, Instant::now());
+                // Answers to CD ("checking disabled") queries skipped DNSSEC
+                // validation, so they must not be served to other clients.
+                if msg.header.z & 1 == 0 {
+                    self.cache().insert(response, Instant::now());
+                }
                 log(Outcome::Forwarded);
                 Some(bytes)
             }

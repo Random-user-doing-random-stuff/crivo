@@ -58,9 +58,14 @@ fn answer(query: &Message, ip: Ipv4Addr, id: u16) -> Vec<u8> {
 /// Starts a fake upstream on one port for both UDP and TCP. Returns its
 /// address and a count of the queries it has received.
 async fn fake_upstream(behaviour: Upstream) -> (SocketAddr, Arc<AtomicUsize>) {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    // The free UDP port the OS picks may be taken for TCP; try another.
+    let (udp, tcp, addr) = loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        if let Ok(tcp) = TcpListener::bind(addr).await {
+            break (udp, tcp, addr);
+        }
+    };
     let queries = Arc::new(AtomicUsize::new(0));
     let (udp_count, tcp_count) = (queries.clone(), queries.clone());
 
@@ -544,5 +549,24 @@ async fn tcp_connections_beyond_the_cap_are_closed() {
             .header
             .id,
         7
+    );
+}
+
+#[tokio::test]
+async fn answers_to_cd_queries_are_not_cached() {
+    let (upstream, queries) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+    // The fake upstream does not echo the CD bit, so this tests that the
+    // decision is made on the client's query, not on the upstream's reply.
+    let mut cd = query(1, "example.com");
+    cd.header.z = 0b001;
+    udp_exchange(server, &cd.to_bytes().unwrap()).await.unwrap();
+    udp_exchange(server, &query(2, "example.com").to_bytes().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        queries.load(Ordering::SeqCst),
+        2,
+        "the CD answer must not be cached"
     );
 }
