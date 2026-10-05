@@ -211,3 +211,37 @@ also sends each entry to a `tokio::sync::broadcast` channel holding the last
 - **The stream follows the login.** It is behind the session check like
   every other API route, and it ends at the next event after the session
   ends, so logging out stops the feed.
+
+## Tracker companies and weekly reports
+
+**Which company is behind a domain.** `companies.rs` builds a domain ->
+company map from three sources:
+
+- DuckDuckGo's web tracker list and its app tracker list. They are
+  downloaded at runtime, saved next to the database, and refreshed weekly.
+  They are CC BY-NC-SA 4.0, so they are never stored in this repository, and
+  the dashboard credits them.
+- A short list of our own for app and smart-TV trackers those lists miss
+  (AppsFlyer, Adjust, Branch, Samsung ACR, LG).
+
+Lookup walks parent domains, like the blocklist, so `googleads.g.doubleclick.net`
+finds `doubleclick.net`. DuckDuckGo names products like "Google Ads
+(Google)"; the company is the part in parentheses, so all of a company's
+products group together. The app list also records what each company's
+trackers collect, such as device model or location, and the dashboard shows
+that next to the company.
+
+Only trackers that DuckDuckGo blocks by default count. Its lists also
+describe domains it deliberately lets through, such as `youtube.com`,
+`gstatic.com` or CDNs (`"default": "ignore"`). An early version counted
+those, and reported that a TV "contacted 10 tracking companies" when most
+of them were just video and app traffic. Counting only blocked trackers
+brought it to the honest 4.
+
+**Reports across retention.** Individual queries are kept for
+`retention_days` (7 by default) and then rolled up into per-day totals. A
+weekly report that compares with the week before therefore needs both. The
+statistics read per-device, per-domain counts from a `UNION ALL` of the
+detailed log and the per-day totals. Each query is in exactly one of the two,
+so nothing is counted twice; the only cost is that rolled-up days count by
+whole UTC days.
