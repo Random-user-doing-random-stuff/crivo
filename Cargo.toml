@@ -1,6 +1,7 @@
-[package]
-name = "crivo"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+members = ["crates/*"]
+exclude = ["fuzz"]
+resolver = "3"
 
-[dependencies]
+[workspace.package]
+edition = "2024"

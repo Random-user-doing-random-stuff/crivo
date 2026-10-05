@@ -1,0 +1,12 @@
+[package]
+name = "crivo-proto"
+version = "0.1.0"
+description = "Hand-written DNS message parser and serializer (RFC 1035)"
+edition.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+# Differential testing only. Never a normal dependency.
+hickory-proto = "0.26"
