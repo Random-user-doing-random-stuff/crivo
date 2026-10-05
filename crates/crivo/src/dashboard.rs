@@ -6,6 +6,7 @@
 //! can't make the browser send it), which together with JSON-only request
 //! bodies protects the API from cross-site requests.
 
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,20 +15,23 @@ use std::time::Instant;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
+use futures_util::Stream;
 use rusqlite::Connection;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, info, warn};
 
 use crate::auth::{self, LoginLimiter, SESSION_TTL, Sessions};
 use crate::lists::Lists;
 use crate::stats;
-use crate::storage::{self, now_ms};
+use crate::storage::{self, Logger, now_ms};
 
 const COOKIE: &str = "crivo_session";
 const HOUR_MS: i64 = 3_600_000;
@@ -44,6 +48,7 @@ pub struct Dashboard {
     password_hash: String,
     retention_days: u32,
     lists: Arc<Lists>,
+    logger: Logger,
     sessions: Sessions,
     limiter: LoginLimiter,
 }
@@ -54,12 +59,14 @@ impl Dashboard {
         password_hash: String,
         retention_days: u32,
         lists: Arc<Lists>,
+        logger: Logger,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             password_hash,
             retention_days,
             lists,
+            logger,
             sessions: Sessions::default(),
             limiter: LoginLimiter::default(),
         })
@@ -77,6 +84,7 @@ pub fn router(state: Arc<Dashboard>) -> Router {
             get(device).put(rename_device).delete(clear_device_name),
         )
         .route("/api/top-blocked", get(top_blocked))
+        .route("/api/feed", get(feed))
         .route("/api/lists", get(lists).post(add_list))
         .route("/api/lists/{id}", patch(update_list).delete(remove_list))
         .route("/api/lists/{id}/refresh", post(refresh_list))
@@ -315,6 +323,32 @@ async fn device(
             "no queries from this device in this period",
         )
     })
+}
+
+/// Server-Sent Events: one `query` event per answered query, as it happens.
+/// A viewer that falls behind gets a `missed` event with how many it lost.
+/// The stream ends when its session does (logout or expiry).
+async fn feed(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let token = session_token(&headers).unwrap_or_default().to_string();
+    let rx = state.logger.subscribe();
+    let stream =
+        futures_util::stream::unfold((rx, state, token), |(mut rx, state, token)| async move {
+            let event = match rx.recv().await {
+                Ok(entry) => Event::default().event("query").json_data(&entry).ok()?,
+                Err(RecvError::Lagged(missed)) => {
+                    Event::default().event("missed").data(missed.to_string())
+                }
+                Err(RecvError::Closed) => return None,
+            };
+            if !state.sessions.is_valid(&token, Instant::now()) {
+                return None;
+            }
+            Some((Ok(event), (rx, state, token)))
+        });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]

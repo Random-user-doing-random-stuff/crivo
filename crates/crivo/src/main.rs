@@ -68,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
     };
     info!(domains = live.get().len(), "blocklist loaded");
 
-    let server = Server::bind(&config, live, logger).await?;
+    let server = Server::bind(&config, live, logger.clone()).await?;
     info!(listen = %server.local_addr()?, upstream = %config.upstream, "crivo is running");
 
     match (&config.dashboard.password_hash, &lists, &config.database) {
@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
                 hash.clone(),
                 config.retention_days,
                 lists.clone(),
+                logger.clone(),
             );
             tokio::spawn(async move {
                 if let Err(e) = dashboard::serve(listener, state).await {

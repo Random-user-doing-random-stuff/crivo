@@ -223,6 +223,7 @@ dependencies = [
  "argon2",
  "axum",
  "crivo-proto",
+ "futures-util",
  "getrandom 0.4.3",
  "reqwest",
  "rusqlite",

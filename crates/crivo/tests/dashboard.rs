@@ -11,7 +11,7 @@ use crivo::auth;
 use crivo::blocklist::LiveBlocklist;
 use crivo::dashboard::{self, Dashboard};
 use crivo::lists::Lists;
-use crivo::storage::{self, now_ms};
+use crivo::storage::{self, Logger, Outcome, QueryLog, now_ms};
 use crivo_proto::Name;
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ const PASSWORD: &str = "correct horse battery";
 struct TestDashboard {
     url: String,
     live: LiveBlocklist,
+    logger: Logger,
     db: PathBuf,
     http: reqwest::Client,
     dir: PathBuf,
@@ -49,7 +50,8 @@ async fn start(name: &str) -> TestDashboard {
     let lists = Arc::new(Lists::new(vec![file], vec![], db.clone(), live.clone()).unwrap());
     lists.rebuild().await.unwrap();
     let hash = auth::hash_password(PASSWORD).unwrap();
-    let state = Dashboard::new(db.clone(), hash, 7, lists);
+    let logger = Logger::disabled();
+    let state = Dashboard::new(db.clone(), hash, 7, lists, logger.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(dashboard::serve(listener, state));
@@ -57,6 +59,7 @@ async fn start(name: &str) -> TestDashboard {
     TestDashboard {
         url,
         live,
+        logger,
         db,
         http: reqwest::Client::new(),
         dir,
@@ -460,4 +463,80 @@ async fn pages_get_security_headers_and_unknown_api_paths_404() {
 
     let (status, ..) = d.request(Method::GET, "/api/nope", None, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn query_log(domain: &str, outcome: Outcome) -> QueryLog {
+    QueryLog {
+        time: now_ms(),
+        client: "192.168.1.23".parse().unwrap(),
+        domain: domain.into(),
+        qtype: 1,
+        outcome,
+        latency_us: 20,
+    }
+}
+
+/// Reads the event stream until `needle` shows up, or fails after 5 s.
+async fn read_until(res: &mut reqwest::Response, needle: &str) -> String {
+    let mut seen = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !seen.contains(needle) {
+            let chunk = res.chunk().await.unwrap().expect("stream ended early");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{needle:?} not in feed: {seen:?}"));
+    seen
+}
+
+#[tokio::test]
+async fn feed_requires_a_session() {
+    let d = start("feed-auth").await;
+    let (status, ..) = d.request(Method::GET, "/api/feed", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn feed_streams_queries_live_and_ends_with_the_session() {
+    let d = start("feed").await;
+    let session = d.session().await;
+    let mut res = d
+        .http
+        .get(format!("{}/api/feed", d.url))
+        .header(header::COOKIE, &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+
+    // The subscription exists once the response headers arrive.
+    d.logger
+        .record(query_log("ads.tracker.example", Outcome::Blocked));
+    let seen = read_until(&mut res, "ads.tracker.example").await;
+    assert!(seen.contains("event: query"), "{seen}");
+    assert!(seen.contains(r#""outcome":"blocked""#), "{seen}");
+
+    let (status, ..) = d
+        .request(Method::POST, "/api/logout", Some(&session), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    d.logger
+        .record(query_log("after-logout.example", Outcome::Forwarded));
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut rest = String::new();
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            rest.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        rest
+    })
+    .await
+    .expect("feed must end after logout");
+    assert!(!rest.contains("after-logout.example"), "{rest}");
 }
