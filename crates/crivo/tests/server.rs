@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crivo::blocklist::{Blocklist, LiveBlocklist};
 use crivo::config::{BlockResponse, Config};
-use crivo::server::Server;
+use crivo::server::{MAX_FORWARDS_PER_CLIENT, MAX_TCP_CONNECTIONS, MAX_TCP_PER_CLIENT, Server};
 use crivo::storage::Logger;
 use crivo_proto::{Header, Message, Name, Question, RData, Record, class, rcode, rtype};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -58,9 +58,14 @@ fn answer(query: &Message, ip: Ipv4Addr, id: u16) -> Vec<u8> {
 /// Starts a fake upstream on one port for both UDP and TCP. Returns its
 /// address and a count of the queries it has received.
 async fn fake_upstream(behaviour: Upstream) -> (SocketAddr, Arc<AtomicUsize>) {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    // The free UDP port the OS picks may be taken for TCP; try another.
+    let (udp, tcp, addr) = loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        if let Ok(tcp) = TcpListener::bind(addr).await {
+            break (udp, tcp, addr);
+        }
+    };
     let queries = Arc::new(AtomicUsize::new(0));
     let (udp_count, tcp_count) = (queries.clone(), queries.clone());
 
@@ -500,4 +505,182 @@ async fn answered_queries_are_logged_to_sqlite_with_their_outcome() {
         .unwrap();
     assert_eq!(client, "127.0.0.1");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Connects from a given loopback address, to act as a separate device.
+async fn connect_from(ip: [u8; 4], server: SocketAddr) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from((ip, 0))).unwrap();
+    socket.connect(server).await.unwrap()
+}
+
+/// Opens a connection and proves it is served by answering a query on it.
+async fn served(ip: [u8; 4], server: SocketAddr, id: u16) -> TcpStream {
+    let mut stream = connect_from(ip, server).await;
+    write_frame(&mut stream, &query(id, "example.com").to_bytes().unwrap()).await;
+    assert_eq!(
+        Message::parse(&read_frame(&mut stream).await)
+            .unwrap()
+            .header
+            .id,
+        id
+    );
+    stream
+}
+
+async fn is_closed(mut stream: TcpStream) -> bool {
+    let _ = stream.write_all(&[0, 12]).await;
+    let mut byte = [0u8; 1];
+    matches!(
+        timeout(Duration::from_secs(2), stream.read(&mut byte)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+#[tokio::test]
+async fn one_client_cannot_take_every_tcp_slot() {
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+    let mut held = Vec::new();
+    for id in 0..MAX_TCP_PER_CLIENT {
+        held.push(served([127, 0, 0, 2], server, u16::try_from(id).unwrap()).await);
+    }
+    assert!(is_closed(connect_from([127, 0, 0, 2], server).await).await);
+    // Another device is still served.
+    served([127, 0, 0, 3], server, 99).await;
+    // Closing one of the first client's connections gives it a slot back.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    served([127, 0, 0, 2], server, 100).await;
+}
+
+#[tokio::test]
+async fn tcp_connections_beyond_the_global_cap_are_closed() {
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+    // Fill every slot from enough devices to stay under the per-client cap.
+    let mut held = Vec::new();
+    for i in 0..MAX_TCP_CONNECTIONS {
+        let device = u8::try_from(10 + i / MAX_TCP_PER_CLIENT).unwrap();
+        held.push(served([127, 0, 0, device], server, u16::try_from(i).unwrap()).await);
+    }
+    assert!(is_closed(connect_from([127, 0, 0, 200], server).await).await);
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    served([127, 0, 0, 200], server, 7).await;
+}
+
+#[tokio::test]
+async fn answers_to_cd_queries_are_not_cached() {
+    let (upstream, queries) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+    // The fake upstream does not echo the CD bit, so this tests that the
+    // decision is made on the client's query, not on the upstream's reply.
+    let mut cd = query(1, "example.com");
+    cd.header.z = 0b001;
+    udp_exchange(server, &cd.to_bytes().unwrap()).await.unwrap();
+    udp_exchange(server, &query(2, "example.com").to_bytes().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        queries.load(Ordering::SeqCst),
+        2,
+        "the CD answer must not be cached"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_client_cannot_use_every_forward_or_stop_cached_and_blocked_answers() {
+    let (upstream, _) = fake_upstream(Upstream::Silent).await;
+    let config = Config {
+        upstream_timeout_ms: 3_000,
+        ..test_config(upstream)
+    };
+    let server = start(config, tracker_blocklist()).await;
+
+    // One client starts as many forwards as it may; the silent upstream
+    // keeps them all waiting.
+    let socket = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    for i in 0..MAX_FORWARDS_PER_CLIENT {
+        let q = query(u16::try_from(i).unwrap(), &format!("slow{i}.example"));
+        socket
+            .send_to(&q.to_bytes().unwrap(), server)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Its next forward is refused at once instead of waiting 3 s.
+    let started = std::time::Instant::now();
+    let q = query(999, "one-more.example").to_bytes().unwrap();
+    socket.send_to(&q, server).await.unwrap();
+    let mut buf = vec![0; 512];
+    let reply = loop {
+        let (len, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = Message::parse(&buf[..len]).unwrap();
+        if reply.header.id == 999 {
+            break reply;
+        }
+    };
+    assert_eq!(reply.header.rcode, rcode::SERVFAIL);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "refused immediately"
+    );
+
+    // Blocked answers still work for that client, and other clients can
+    // still forward (their query reaches the upstream and times out, rather
+    // than being refused at once).
+    let other = UdpSocket::bind("127.0.0.3:0").await.unwrap();
+    other.connect(server).await.unwrap();
+    other
+        .send(&query(1, "ads.tracker.example").to_bytes().unwrap())
+        .await
+        .unwrap();
+    let len = timeout(Duration::from_secs(1), other.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        only_a(&Message::parse(&buf[..len]).unwrap()),
+        Ipv4Addr::UNSPECIFIED
+    );
+    socket
+        .send_to(
+            &query(1000, "ads.tracker.example").to_bytes().unwrap(),
+            server,
+        )
+        .await
+        .unwrap();
+    let blocked = loop {
+        let (len, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = Message::parse(&buf[..len]).unwrap();
+        if reply.header.id == 1000 {
+            break reply;
+        }
+    };
+    assert_eq!(only_a(&blocked), Ipv4Addr::UNSPECIFIED);
+    let started = std::time::Instant::now();
+    other
+        .send(&query(2, "other-client.example").to_bytes().unwrap())
+        .await
+        .unwrap();
+    let len = timeout(Duration::from_secs(5), other.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Message::parse(&buf[..len]).unwrap().header.rcode,
+        rcode::SERVFAIL
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "other client's forward was attempted, not refused"
+    );
 }

@@ -54,7 +54,7 @@ pub struct Dashboard {
     logger: Logger,
     sessions: Sessions,
     limiter: LoginLimiter,
-    verify_permits: Semaphore,
+    verify_permits: Arc<Semaphore>,
 }
 
 impl Dashboard {
@@ -73,7 +73,7 @@ impl Dashboard {
             logger,
             sessions: Sessions::default(),
             limiter: LoginLimiter::default(),
-            verify_permits: Semaphore::new(MAX_CONCURRENT_VERIFIES),
+            verify_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
         })
     }
 }
@@ -225,17 +225,21 @@ async fn login(
     // Argon2 is deliberately slow and uses about 19 MiB per check. Run it off
     // the async threads, and only a couple at a time, so a flood of logins
     // queues up instead of exhausting memory.
-    let ok = {
-        let _permit = state
-            .verify_permits
-            .acquire()
-            .await
-            .map_err(ApiError::internal)?;
-        let hash = state.password_hash.clone();
-        tokio::task::spawn_blocking(move || auth::verify_password(&hash, &body.password))
-            .await
-            .map_err(ApiError::internal)?
-    };
+    // The permit moves into the blocking task: if the client disconnects,
+    // the check still runs to the end and keeps its slot until then.
+    let permit = state
+        .verify_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    let hash = state.password_hash.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        auth::verify_password(&hash, &body.password)
+    })
+    .await
+    .map_err(ApiError::internal)?;
     if !ok {
         warn!(%ip, "failed dashboard login");
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong password"));
