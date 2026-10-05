@@ -7,13 +7,17 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::upstream::Upstream;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Address and port to answer DNS queries on, over UDP and TCP.
     pub listen: SocketAddr,
     /// DNS server that non-blocked queries are forwarded to.
-    pub upstream: SocketAddr,
+    /// `1.1.1.1:53` for plain DNS, or `tls://1.1.1.1:853#cloudflare-dns.com`
+    /// for DNS-over-TLS (the part after `#` is the certificate's name).
+    pub upstream: Upstream,
     /// How long to wait for the upstream before answering SERVFAIL.
     pub upstream_timeout_ms: u64,
     /// Hosts-format files of domains to block. Relative paths are relative
@@ -70,7 +74,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 5300)),
-            upstream: SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+            upstream: Upstream::Plain(SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53))),
             upstream_timeout_ms: 2000,
             blocklists: Vec::new(),
             allowlist: Vec::new(),
