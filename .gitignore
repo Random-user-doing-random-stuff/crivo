@@ -14,3 +14,6 @@ GATES.md
 # Local config with secrets, and downloaded blocklists
 crivo.local.toml
 crivo-lists/
+
+# Local agent instructions, kept out of the repository
+CLAUDE.md
