@@ -186,6 +186,17 @@ mod tests {
     }
 
     #[test]
+    fn the_production_config_is_valid() {
+        let config = Config::parse(include_str!("../../../deploy/crivo.toml")).unwrap();
+        assert!(
+            matches!(config.upstream, Upstream::Tls { .. }),
+            "encrypted by default"
+        );
+        assert_eq!(config.listen.port(), 53);
+        assert!(config.database.is_some_and(|d| d.is_absolute()));
+    }
+
+    #[test]
     fn rejects_public_and_wildcard_listen_addresses() {
         for addr in ["8.8.8.8:53", "0.0.0.0:53", "[::]:53", "[2001:db8::1]:53"] {
             let err = Config::parse(&format!("listen = \"{addr}\"")).unwrap_err();

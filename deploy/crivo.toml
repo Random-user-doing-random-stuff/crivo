@@ -1,0 +1,28 @@
+# Crivo production config, installed as /etc/crivo/crivo.toml.
+# Replace 192.168.1.2 with the Pi's own LAN address (`hostname -I`).
+
+# DNS for the whole network. Port 53 is bound thanks to the systemd unit's
+# CAP_NET_BIND_SERVICE; Crivo itself never runs as root. Crivo refuses
+# public and wildcard (0.0.0.0) addresses so it can't be an open resolver.
+listen = "192.168.1.2:53"
+
+# Encrypted upstream: your ISP can't read or alter your lookups.
+upstream = "tls://1.1.1.1:853#cloudflare-dns.com"
+upstream_timeout_ms = 2000
+
+# Relative to this file: /etc/crivo/lists/starter.txt. Add bigger lists by
+# URL from the dashboard.
+blocklists = ["lists/starter.txt"]
+allowlist = []
+block_response = "null_ip"
+cache_size = 10000
+
+# The query log lives in systemd's StateDirectory.
+database = "/var/lib/crivo/crivo.db"
+retention_days = 7
+tracker_companies = true
+
+[dashboard]
+listen = "192.168.1.2:8080"
+# Generate with: crivo hash-password
+# password_hash = "$argon2id$v=19$..."
