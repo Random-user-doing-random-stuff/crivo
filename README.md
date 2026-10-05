@@ -24,7 +24,7 @@ companies are behind them.
 | 3 | Blocking and cache | Done |
 | 4 | Storage | Done |
 | 5 | Dashboard (core complete) | Done |
-| 6 | Extras: live feed, company reports, DNS-over-TLS | |
+| 6 | Extras: live feed, company reports, DNS-over-TLS | Live feed done |
 | 7 | Deploy on a Raspberry Pi | |
 
 ## Layout
@@ -120,6 +120,12 @@ bound with `CAP_NET_BIND_SERVICE`.
 The dashboard shows what each device on the network looks up, what was
 blocked, and lets you manage blocklists, the allowlist and device names.
 Changes to lists apply immediately, without restarting.
+
+**Live feed.** The Live page shows every query the moment it is answered:
+which device asked, for what, whether it was blocked, and how long it took.
+Pause it, or filter by device or to blocked queries only.
+
+![Live query feed](docs/screenshots/live-light.png)
 
 | | |
 |---|---|
