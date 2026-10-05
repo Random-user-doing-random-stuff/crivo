@@ -38,14 +38,17 @@ pub const MAX_TCP_CONNECTIONS: usize = 64;
 /// can't take every slot and lock the others out of DNS over TCP (the
 /// fallback for answers too big for UDP).
 pub const MAX_TCP_PER_CLIENT: usize = 8;
-/// UDP queries being answered at once (each forward needs its own socket).
-/// Queries beyond this are dropped; clients retry.
+/// Queries being forwarded upstream at once. Each holds a socket (a UDP
+/// socket or an upstream TCP connection) until it is answered or times out.
+/// Blocked and cached answers need no socket and are never limited.
 ///
-/// Worst case, the caps use 512 + 64 × 2 (client plus upstream connection)
-/// = 640 file descriptors, well under the usual default limit of 1,024 that
-/// systemd gives a service, leaving room for listeners, SQLite and the
-/// dashboard.
-const MAX_UDP_IN_FLIGHT: usize = 512;
+/// Worst case, the caps use 512 forwards + 64 client TCP connections = 576
+/// file descriptors, well under the usual default limit of 1,024 that systemd
+/// gives a service, leaving room for listeners, SQLite and the dashboard.
+pub const MAX_FORWARDS: usize = 512;
+/// Forwards one client address may have in progress at once, so one device
+/// sending slow queries can't use every forward slot.
+pub const MAX_FORWARDS_PER_CLIENT: usize = 64;
 /// UDP payload limit for clients that do not advertise one with EDNS.
 const CLASSIC_UDP_LIMIT: usize = 512;
 /// TTL of blocked answers. Short, so unblocking a domain takes effect soon.
@@ -83,6 +86,8 @@ impl Server {
                 block_response: config.block_response,
                 cache: Mutex::new(Cache::new(config.cache_size)),
                 logger,
+                forwards: Arc::new(Semaphore::new(MAX_FORWARDS)),
+                forward_clients: PerClient::new(MAX_FORWARDS_PER_CLIENT),
             }),
         })
     }
@@ -123,7 +128,6 @@ async fn bind_pair(listen: SocketAddr) -> anyhow::Result<(UdpSocket, TcpListener
 
 async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     let mut buf = vec![0; MAX_MESSAGE];
-    let in_flight = Arc::new(Semaphore::new(MAX_UDP_IN_FLIGHT));
     loop {
         let (len, client) = match socket.recv_from(&mut buf).await {
             Ok(received) => received,
@@ -132,14 +136,9 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 continue;
             }
         };
-        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
-            debug!(%client, "too many UDP queries in flight; dropping one");
-            continue;
-        };
         let query = buf[..len].to_vec();
         let (socket, resolver) = (socket.clone(), resolver.clone());
         tokio::spawn(async move {
-            let _permit = permit;
             if let Some(response) = resolver.handle(&query, client, Transport::Udp).await
                 && let Err(e) = socket.send_to(&response, client).await
             {
@@ -149,21 +148,41 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     }
 }
 
-/// Open TCP connections per client address.
-#[derive(Default)]
-struct PerClient(Mutex<HashMap<IpAddr, usize>>);
+/// Counts what each client holds (TCP connections, or forwards in
+/// progress) and refuses more than `max`.
+struct PerClient {
+    max: usize,
+    open: Mutex<HashMap<IpAddr, usize>>,
+}
 
-/// One client's claim on a connection; gives it back when dropped.
+/// One client's claim; gives it back when dropped.
 struct ClientSlot {
     clients: Arc<PerClient>,
     ip: IpAddr,
 }
 
+/// The address a client is counted under. An IPv6 device can use many
+/// addresses within its /64, so those all count as one client.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+    }
+}
+
 impl PerClient {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            open: Mutex::default(),
+        })
+    }
+
     fn try_take(self: &Arc<Self>, ip: IpAddr) -> Option<ClientSlot> {
+        let ip = client_key(ip);
         let mut open = self.lock();
         let n = open.entry(ip).or_insert(0);
-        if *n >= MAX_TCP_PER_CLIENT {
+        if *n >= self.max {
             return None;
         }
         *n += 1;
@@ -175,7 +194,7 @@ impl PerClient {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
         // Each update is one increment or decrement; a poisoned map is intact.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -193,7 +212,7 @@ impl Drop for ClientSlot {
 
 async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
     let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
-    let clients = Arc::new(PerClient::default());
+    let clients = PerClient::new(MAX_TCP_PER_CLIENT);
     loop {
         let (stream, client) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -276,6 +295,8 @@ struct Resolver {
     block_response: BlockResponse,
     cache: Mutex<Cache>,
     logger: Logger,
+    forwards: Arc<Semaphore>,
+    forward_clients: Arc<PerClient>,
 }
 
 impl Resolver {
@@ -343,6 +364,18 @@ impl Resolver {
             log(Outcome::Cached);
             return Some(bytes);
         }
+
+        // Over the limits, answer SERVFAIL at once: the client retries later
+        // instead of waiting, and no socket is used.
+        let slots = self
+            .forward_clients
+            .try_take(client.ip())
+            .zip(self.forwards.clone().try_acquire_owned().ok());
+        let Some(_slots) = slots else {
+            debug!(%client, name = %question.name, "too many forwards in progress");
+            log(Outcome::Failed);
+            return reply_to(&msg, rcode::SERVFAIL).to_bytes().ok();
+        };
 
         let forward = async {
             match transport {
@@ -526,6 +559,28 @@ mod tests {
             });
         }
         q
+    }
+
+    #[test]
+    fn ipv6_clients_are_counted_per_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(client_key(a), client_key(b));
+        assert_ne!(client_key(a), client_key(other));
+        let v4: IpAddr = "192.168.1.5".parse().unwrap();
+        assert_eq!(client_key(v4), v4);
+
+        let clients = PerClient::new(2);
+        let first = clients.try_take(a).unwrap();
+        let _second = clients.try_take(b).unwrap();
+        assert!(clients.try_take(a).is_none(), "same /64 shares the limit");
+        assert!(clients.try_take(other).is_some());
+        drop(first);
+        assert!(
+            clients.try_take(b).is_some(),
+            "released slots can be reused"
+        );
     }
 
     #[test]
