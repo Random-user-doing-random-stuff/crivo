@@ -6,6 +6,7 @@ pub mod cache;
 pub mod config;
 pub mod dashboard;
 pub mod lists;
+pub mod live;
 pub mod server;
 pub mod stats;
 pub mod storage;
