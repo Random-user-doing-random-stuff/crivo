@@ -194,6 +194,9 @@ mod tests {
         );
         assert_eq!(config.listen.port(), 53);
         assert!(config.database.is_some_and(|d| d.is_absolute()));
+        // The unit passes the config as a systemd credential, from another
+        // directory, so relative paths would not resolve.
+        assert!(config.blocklists.iter().all(|p| p.is_absolute()));
     }
 
     #[test]

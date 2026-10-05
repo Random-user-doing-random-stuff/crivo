@@ -1,4 +1,6 @@
-# Crivo production config, installed as /etc/crivo/crivo.toml.
+# Crivo production config, installed as /etc/crivo/crivo.toml (mode 0600,
+# root only: it holds the dashboard password hash). systemd passes it to the
+# service as a credential, so paths in it must be absolute.
 # Replace 192.168.1.2 with the Pi's own LAN address (`hostname -I`).
 
 # DNS for the whole network. Port 53 is bound thanks to the systemd unit's
@@ -10,9 +12,8 @@ listen = "192.168.1.2:53"
 upstream = "tls://1.1.1.1:853#cloudflare-dns.com"
 upstream_timeout_ms = 2000
 
-# Relative to this file: /etc/crivo/lists/starter.txt. Add bigger lists by
-# URL from the dashboard.
-blocklists = ["lists/starter.txt"]
+# Add bigger lists by URL from the dashboard.
+blocklists = ["/etc/crivo/lists/starter.txt"]
 allowlist = []
 block_response = "null_ip"
 cache_size = 10000

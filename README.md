@@ -81,7 +81,7 @@ nothing else needs installing on the Pi.
 cd web && npm ci && npm run build && cd ..
 CROSS_CONTAINER_ENGINE=podman cross build --release --target aarch64-unknown-linux-musl -p crivo
 scp target/aarch64-unknown-linux-musl/release/crivo deploy/crivo.service deploy/crivo.toml \
-    lists/starter.txt pi@raspberrypi.local:
+    lists/starter.txt <user>@<pi-hostname>.local:    # the user and hostname you set in Imager
 ```
 
 **2. Install** (on the Pi):
@@ -90,12 +90,12 @@ scp target/aarch64-unknown-linux-musl/release/crivo deploy/crivo.service deploy/
 sudo ss -lunp 'sport = :53'          # nothing else may use port 53
 sudo install -m 755 crivo /usr/local/bin/crivo
 sudo install -d /etc/crivo/lists
-sudo install -m 644 crivo.toml /etc/crivo/crivo.toml
+sudo install -m 600 crivo.toml /etc/crivo/crivo.toml   # root only: holds the password hash
 sudo install -m 644 starter.txt /etc/crivo/lists/starter.txt
 sudo install -m 644 crivo.service /etc/systemd/system/crivo.service
 ```
 
-**3. Configure.** Find the Pi's address with `hostname -I`, then edit `/etc/crivo/crivo.toml`:
+**3. Configure.** Find the Pi's address with `hostname -I`, then `sudo nano /etc/crivo/crivo.toml`:
 put that address in both `listen` lines, and paste the output of `crivo hash-password` as
 `password_hash` under `[dashboard]`.
 
@@ -197,8 +197,8 @@ week before, ready to print or save as a PDF.
 *Screenshots show generated demo data.*
 
 - **Login.** There is one admin password, stored only as an Argon2id hash. Sessions use a
-  random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie and last 7 days. After 5
-  wrong passwords, an address has to wait 15 minutes.
+  random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie and last 7 days. Each address
+  gets 5 login attempts per 15 minutes.
 - **Lists by URL.** Paste the URL of any hosts-format list, for example
   [StevenBlack's](https://github.com/StevenBlack/hosts). Crivo downloads it and refreshes it
   daily.
@@ -246,10 +246,11 @@ DNS-over-TLS with a self-signed certificate. Nothing leaves the machine. On a Ry
   - Forward and connection limits, per device and in total, keep one device from exhausting
     the server.
 - **Dashboard.**
-  - Passwords are hashed with Argon2id, and failed logins are rate-limited.
+  - Passwords are hashed with Argon2id, and login attempts are rate-limited.
   - Session cookies are `HttpOnly` and `SameSite=Strict`, and pages send a strict Content
     Security Policy.
-  - No secrets are committed: the password hash lives only in your local config.
+  - No secrets are committed: the password hash lives only in your local config, which on
+    the Pi is root-only and reaches the service as a systemd credential.
 - **Privacy.**
   - Detailed query logs are kept for `retention_days`, then rolled up into daily totals.
   - With DNS-over-TLS, your ISP sees none of your lookups.

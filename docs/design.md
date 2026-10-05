@@ -284,7 +284,9 @@ all compiled in.
 
 **systemd, never root.** `deploy/crivo.service` runs Crivo as a `DynamicUser`, a throwaway
 account systemd creates for the service. Its only privilege is `CAP_NET_BIND_SERVICE`, to bind
-port 53. The config is read from `/etc/crivo`, and the database and downloaded lists live in
+port 53. The config holds the dashboard's password hash, so `/etc/crivo/crivo.toml` is
+root-only (0600) and systemd passes the service a private copy with `LoadCredential=`. The
+database and downloaded lists live in
 `/var/lib/crivo`, systemd's `StateDirectory`. The rest of the file system is read-only, and a
 system-call filter (`@system-service`, minus `@privileged`) plus `MemoryDenyWriteExecute`
 limit what a compromised process could do.
