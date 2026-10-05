@@ -26,6 +26,9 @@ enum Mode {
     Normal,
     /// Closes the connection after each answer.
     CloseAfterEach,
+    /// Answers the first query on a connection, then goes silent but keeps
+    /// the connection open, like one that died without a reset.
+    SilentAfterFirst,
 }
 
 struct TlsServer {
@@ -59,6 +62,21 @@ fn answer(query: &Message) -> Vec<u8> {
             ..Header::default()
         },
         questions: query.questions.clone(),
+        // Like a real server, answer EDNS queries with an OPT record.
+        additionals: query
+            .additionals
+            .iter()
+            .filter(|r| r.data.rtype() == 41)
+            .map(|_| Record {
+                name: Name::root(),
+                class: 1232,
+                ttl: 0,
+                data: RData::Unknown {
+                    rtype: 41,
+                    data: vec![],
+                },
+            })
+            .collect(),
         answers: (0..count)
             .map(|i| Record {
                 name: q.name.clone(),
@@ -95,6 +113,7 @@ async fn tls_server(mode: Mode) -> TlsServer {
                     return;
                 };
                 count.fetch_add(1, Ordering::SeqCst);
+                let mut answered = 0;
                 loop {
                     let Ok(len) = tls.read_u16().await else {
                         return;
@@ -103,6 +122,12 @@ async fn tls_server(mode: Mode) -> TlsServer {
                     if tls.read_exact(&mut buf).await.is_err() {
                         return;
                     }
+                    if let Mode::SilentAfterFirst = mode
+                        && answered > 0
+                    {
+                        continue;
+                    }
+                    answered += 1;
                     let reply = answer(&Message::parse(&buf).unwrap());
                     tls.write_u16(u16::try_from(reply.len()).unwrap())
                         .await
@@ -261,4 +286,57 @@ async fn a_connection_closed_by_the_server_is_replaced() {
         assert_eq!(reply.header.rcode, rcode::NOERROR, "query {id}");
     }
     assert_eq!(upstream.connections.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_silently_dead_connection_costs_a_short_wait_not_a_failure() {
+    let upstream = tls_server(Mode::SilentAfterFirst).await;
+    let server =
+        crivo(TlsUpstream::with_root(upstream.addr, NAME, upstream.cert.clone()).unwrap()).await;
+    assert_eq!(
+        udp(server, &query(1, "first.test")).await.header.rcode,
+        rcode::NOERROR
+    );
+    // The pooled connection now never answers. The next query must not wait
+    // for the 2 s upstream timeout and fail; it moves to a new connection.
+    let started = std::time::Instant::now();
+    let reply = udp(server, &query(2, "second.test")).await;
+    assert_eq!(reply.header.rcode, rcode::NOERROR);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(upstream.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn truncated_answers_keep_edns_for_edns_clients() {
+    let upstream = tls_server(Mode::Normal).await;
+    let server =
+        crivo(TlsUpstream::with_root(upstream.addr, NAME, upstream.cert.clone()).unwrap()).await;
+    // big.test needs ~1 KB; this client advertises 512 bytes with EDNS.
+    let mut q = Message::parse(&query(1, "big.test")).unwrap();
+    q.additionals.push(Record {
+        name: Name::root(),
+        class: 512,
+        ttl: 0,
+        data: RData::Unknown {
+            rtype: 41,
+            data: vec![],
+        },
+    });
+    let reply = udp(server, &q.to_bytes().unwrap()).await;
+    assert!(reply.header.tc);
+    assert!(reply.answers.is_empty());
+    let opt = reply.additionals.iter().find(|r| r.data.rtype() == 41);
+    assert_eq!(
+        opt.map(|r| r.class),
+        Some(1232),
+        "the upstream's OPT is kept"
+    );
+
+    // A client without EDNS gets no OPT back.
+    let reply = udp(server, &query(2, "big.test")).await;
+    assert!(reply.header.tc && reply.additionals.is_empty());
 }

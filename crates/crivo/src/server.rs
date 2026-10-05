@@ -405,7 +405,9 @@ impl Resolver {
                 }
                 // DNS-over-TLS carries both UDP and TCP clients' queries.
                 (UpstreamClient::Tls(tls), _) => {
-                    let bytes = tls.exchange(query).await?;
+                    let bytes = tls
+                        .exchange(query, |b| parse_reply(b, &msg).is_some())
+                        .await?;
                     let response = parse_reply(&bytes, &msg).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "reply does not match the query")
                     })?;
@@ -420,6 +422,11 @@ impl Resolver {
         match result {
             Ok((bytes, response)) => {
                 let rcode = response.header.rcode;
+                let opt = response
+                    .additionals
+                    .iter()
+                    .find(|r| r.data.rtype() == OPT)
+                    .cloned();
                 // Answers to CD ("checking disabled") queries skipped DNSSEC
                 // validation, so they must not be served to other clients.
                 if msg.header.z & 1 == 0 {
@@ -434,6 +441,10 @@ impl Resolver {
                 {
                     let mut truncated = reply_to(&msg, rcode);
                     truncated.header.tc = true;
+                    // EDNS clients must get the OPT record back (RFC 6891).
+                    if msg.additionals.iter().any(|r| r.data.rtype() == OPT) {
+                        truncated.additionals.extend(opt);
+                    }
                     return truncated.to_bytes().ok();
                 }
                 Some(bytes)

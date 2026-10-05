@@ -10,6 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -28,6 +29,13 @@ use crate::server::{read_frame, write_frame};
 /// public resolvers. More can be open at once while busy; extras are closed.
 /// File descriptors: 32 + the 576 of the server's caps stays under 1,024.
 const MAX_IDLE: usize = 32;
+/// Idle connections older than this are not reused. A connection can die
+/// silently (the router reconnects to the ISP, a NAT forgets it) and would
+/// then swallow a query until the upstream timeout.
+const MAX_IDLE_AGE: Duration = Duration::from_secs(20);
+/// How long a reused connection gets to answer before a new one is tried.
+/// Upstreams answer in milliseconds; a silent connection never does.
+const REUSE_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// The upstream as written in the config: `1.1.1.1:53` (plain DNS) or
 /// `tls://1.1.1.1:853#cloudflare-dns.com` (DNS-over-TLS, with the name the
@@ -107,7 +115,8 @@ pub struct TlsUpstream {
     addr: SocketAddr,
     name: ServerName<'static>,
     connector: TlsConnector,
-    idle: Mutex<Vec<TlsStream<TcpStream>>>,
+    /// Open connections and when each went idle.
+    idle: Mutex<Vec<(TlsStream<TcpStream>, Instant)>>,
 }
 
 impl TlsUpstream {
@@ -151,11 +160,20 @@ impl TlsUpstream {
         })
     }
 
-    /// Sends a query and returns the raw answer. Tries an open connection
-    /// first; if the server has closed it in the meantime, uses a new one.
-    pub async fn exchange(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+    /// Sends a query and returns the raw answer, if `accept` approves it
+    /// (the caller checks it answers this query). Tries a recent open
+    /// connection first, briefly; if that fails or stays silent, uses a new
+    /// one. A connection only goes back to the pool after an accepted
+    /// answer, so it can never be left one answer behind.
+    pub async fn exchange(
+        &self,
+        query: &[u8],
+        accept: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
         if let Some(mut stream) = self.take_idle()
-            && let Ok(answer) = round_trip(&mut stream, query).await
+            && let Ok(Ok(answer)) =
+                tokio::time::timeout(REUSE_TIMEOUT, round_trip(&mut stream, query)).await
+            && accept(&answer)
         {
             self.put_back(stream);
             return Ok(answer);
@@ -163,21 +181,28 @@ impl TlsUpstream {
         let tcp = TcpStream::connect(self.addr).await?;
         let mut stream = self.connector.connect(self.name.clone(), tcp).await?;
         let answer = round_trip(&mut stream, query).await?;
+        if !accept(&answer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reply does not match the query",
+            ));
+        }
         self.put_back(stream);
         Ok(answer)
     }
 
+    /// The most recently used idle connection, skipping (and closing) any
+    /// that have been idle too long.
     fn take_idle(&self) -> Option<TlsStream<TcpStream>> {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(|(_, since)| since.elapsed() < MAX_IDLE_AGE);
+        idle.pop().map(|(stream, _)| stream)
     }
 
     fn put_back(&self, stream: TlsStream<TcpStream>) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         if idle.len() < MAX_IDLE {
-            idle.push(stream);
+            idle.push((stream, Instant::now()));
         }
     }
 }
