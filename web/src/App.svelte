@@ -3,6 +3,9 @@
   import DeviceView from './lib/DeviceView.svelte'
   import Devices from './lib/Devices.svelte'
   import ListsView from './lib/ListsView.svelte'
+  import Credit from './lib/Credit.svelte'
+  import ReportView from './lib/ReportView.svelte'
+  import TrackersView from './lib/TrackersView.svelte'
   import LiveView from './lib/LiveView.svelte'
   import Login from './lib/Login.svelte'
   import Overview from './lib/Overview.svelte'
@@ -20,6 +23,13 @@
     () => (session.status = 'in'),
     () => (session.status = 'out'),
   )
+
+  // Company names on every page may come from DuckDuckGo's data, which must
+  // be credited (CC BY-NC-SA); the footer does that on every page.
+  let duckduckgo = $state(false)
+  $effect(() => {
+    if (session.status === 'in') api.trackerData().then((d) => (duckduckgo = d.duckduckgo), () => {})
+  })
 
   // Theme: follow the system unless the viewer picked one. Remembered in
   // this browser only.
@@ -54,15 +64,16 @@
     { page: 'overview', href: '#/', label: 'Overview' },
     { page: 'live', href: '#/live', label: 'Live' },
     { page: 'devices', href: '#/devices', label: 'Devices' },
+    { page: 'trackers', href: '#/trackers', label: 'Trackers' },
     { page: 'lists', href: '#/lists', label: 'Lists' },
   ] as const
-  let current = $derived(route.page === 'device' ? 'devices' : route.page)
+  let current = $derived(route.page === 'device' || route.page === 'report' ? 'devices' : route.page)
 </script>
 
 {#if session.status === 'out'}
   <Login />
 {:else if session.status === 'in'}
-  <header class="top">
+  <header class="top no-print">
     <div class="bar">
       <a class="brand" href="#/">
         <img src="/favicon.svg" alt="" width="28" height="28" />
@@ -97,7 +108,7 @@
   </header>
 
   <main>
-    {#if route.page !== 'lists' && route.page !== 'live'}
+    {#if route.page !== 'lists' && route.page !== 'live' && route.page !== 'report'}
       <div class="filters" role="group" aria-label="Time range">
         {#each ranges as r (r.hours)}
           <button class:selected={view.hours === r.hours} aria-pressed={view.hours === r.hours} onclick={() => (view.hours = r.hours)}>
@@ -109,6 +120,12 @@
 
     {#if route.page === 'overview'}
       <Overview />
+    {:else if route.page === 'trackers'}
+      <TrackersView />
+    {:else if route.page === 'report'}
+      {#key route.client}
+        <ReportView client={route.client} />
+      {/key}
     {:else if route.page === 'live'}
       <LiveView />
     {:else if route.page === 'devices'}
@@ -119,6 +136,9 @@
       {/key}
     {:else}
       <ListsView />
+    {/if}
+    {#if route.page !== 'report'}
+      <footer class="no-print"><Credit {duckduckgo} /></footer>
     {/if}
   </main>
 {/if}
@@ -230,9 +250,15 @@
     }
     nav a {
       padding: 0 6px;
+      white-space: nowrap;
     }
+    /* Five tabs don't fit a phone; let them scroll sideways. */
     nav {
       gap: 0;
+      flex: 1;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
     }
     .end :global(.btn) {
       padding: 0 6px;

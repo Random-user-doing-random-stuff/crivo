@@ -114,6 +114,12 @@ impl Lists {
         Ok(domains)
     }
 
+    /// Where downloaded data lives: a `crivo-lists` directory next to the
+    /// database.
+    pub fn downloads_dir(&self) -> &Path {
+        &self.downloads
+    }
+
     /// Domains in the blocklist the server is using right now.
     pub fn blocked_domains(&self) -> usize {
         self.live.get().len()

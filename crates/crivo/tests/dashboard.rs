@@ -9,8 +9,10 @@ use axum::Router;
 use axum::routing::get;
 use crivo::auth;
 use crivo::blocklist::LiveBlocklist;
+use crivo::companies::Companies;
 use crivo::dashboard::{self, Dashboard};
 use crivo::lists::Lists;
+use crivo::live::Live;
 use crivo::storage::{self, Logger, Outcome, QueryLog, now_ms};
 use crivo_proto::Name;
 use reqwest::{Method, StatusCode, header};
@@ -51,7 +53,14 @@ async fn start(name: &str) -> TestDashboard {
     lists.rebuild().await.unwrap();
     let hash = auth::hash_password(PASSWORD).unwrap();
     let logger = Logger::disabled();
-    let state = Dashboard::new(db.clone(), hash, 7, lists, logger.clone());
+    let state = Dashboard::new(
+        db.clone(),
+        hash,
+        7,
+        lists,
+        logger.clone(),
+        Live::new(Companies::builtin()),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(dashboard::serve(listener, state));
@@ -561,4 +570,66 @@ async fn concurrent_wrong_logins_get_no_more_guesses() {
         }
     }
     assert_eq!((unauthorized, limited), (5, 35));
+}
+
+#[tokio::test]
+async fn companies_and_weekly_report_endpoints() {
+    let d = start("companies").await;
+    let conn = storage::open(&d.db).unwrap();
+    let now = now_ms();
+    for (client, domain, outcome) in [
+        ("192.168.1.23", "log.samsungacr.com", 2),
+        ("192.168.1.23", "log.samsungacr.com", 2),
+        ("192.168.1.31", "inapps.appsflyer.com", 0),
+        ("192.168.1.31", "example.com", 0),
+    ] {
+        conn.execute(
+            "INSERT INTO queries (time, client, domain, qtype, outcome, latency_us) VALUES (?1, ?2, ?3, 1, ?4, 50)",
+            rusqlite::params![now - 60_000, client, domain, outcome],
+        )
+        .unwrap();
+    }
+    let s = d.session().await;
+    let s = Some(s.as_str());
+
+    let (status, _, body) = d.request(Method::GET, "/api/companies", s, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["duckduckgo"], false, "only the built-in list in tests");
+    assert_eq!(body["companies"][0]["company"], "Samsung");
+    assert_eq!(body["companies"][0]["blocked"], 2);
+    assert_eq!(body["companies"][1]["company"], "AppsFlyer");
+    assert_eq!(
+        body["companies"].as_array().unwrap().len(),
+        2,
+        "example.com has no company"
+    );
+
+    let (_, _, top) = d.request(Method::GET, "/api/top-blocked", s, None).await;
+    assert_eq!(top[0]["company"], "Samsung");
+
+    let (status, _, body) = d
+        .request(Method::GET, "/api/devices/192.168.1.23/report", s, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let report = &body["report"];
+    assert_eq!(report["this_week"]["queries"], 2);
+    assert_eq!(report["this_week"]["companies"], 1);
+    assert_eq!(report["companies"][0]["company"], "Samsung");
+    assert_eq!(report["top_blocked"][0]["domain"], "log.samsungacr.com");
+
+    let (status, _, detail) = d
+        .request(Method::GET, "/api/devices/192.168.1.31", s, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["companies"][0]["company"], "AppsFlyer");
+
+    let (_, _, data) = d.request(Method::GET, "/api/tracker-data", s, None).await;
+    assert_eq!(data["duckduckgo"], false);
+
+    let (status, ..) = d
+        .request(Method::GET, "/api/devices/nope/report", s, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, ..) = d.request(Method::GET, "/api/companies", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

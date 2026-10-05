@@ -12,9 +12,27 @@ export function exact(n: number): string {
 }
 
 export function percent(part: number, total: number): string {
-  if (total === 0) return '0%'
+  if (total === 0 || part === 0) return '0%'
   const p = (part / total) * 100
   return `${p < 10 ? p.toFixed(1) : Math.round(p)}%`
+}
+
+/** `unique_identifier` -> `unique identifier` */
+export function signal(s: string): string {
+  return s.replaceAll('_', ' ')
+}
+
+/** Signed percentage change, or null when there is no baseline. */
+export function change(now: number, before: number): string | null {
+  if (before === 0) return null
+  const p = Math.round(((now - before) / before) * 100)
+  // From a tiny baseline the exact figure means nothing.
+  if (p > 999) return '> +999%'
+  return `${p > 0 ? '+' : ''}${p}%`
+}
+
+export function day(ms: number): string {
+  return new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short' })
 }
 
 export function ago(ms: number, now = Date.now()): string {

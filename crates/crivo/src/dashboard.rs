@@ -30,7 +30,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, info, warn};
 
 use crate::auth::{self, LoginLimiter, SESSION_TTL, Sessions};
+use crate::companies::Companies;
 use crate::lists::Lists;
+use crate::live::Live;
 use crate::stats;
 use crate::storage::{self, Logger, now_ms};
 
@@ -52,6 +54,7 @@ pub struct Dashboard {
     retention_days: u32,
     lists: Arc<Lists>,
     logger: Logger,
+    companies: Live<Companies>,
     sessions: Sessions,
     limiter: LoginLimiter,
     verify_permits: Arc<Semaphore>,
@@ -64,6 +67,7 @@ impl Dashboard {
         retention_days: u32,
         lists: Arc<Lists>,
         logger: Logger,
+        companies: Live<Companies>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
@@ -71,6 +75,7 @@ impl Dashboard {
             retention_days,
             lists,
             logger,
+            companies,
             sessions: Sessions::default(),
             limiter: LoginLimiter::default(),
             verify_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
@@ -90,6 +95,14 @@ pub fn router(state: Arc<Dashboard>) -> Router {
         )
         .route("/api/top-blocked", get(top_blocked))
         .route("/api/feed", get(feed))
+        .route("/api/companies", get(companies))
+        .route(
+            "/api/tracker-data",
+            get(|State(state): State<Arc<Dashboard>>| async move {
+                Json(json!({ "duckduckgo": state.companies.get().from_duckduckgo() }))
+            }),
+        )
+        .route("/api/devices/{client}/report", get(report))
         .route("/api/lists", get(lists).post(add_list))
         .route("/api/lists/{id}", patch(update_list).delete(remove_list))
         .route("/api/lists/{id}/refresh", post(refresh_list))
@@ -329,8 +342,9 @@ async fn device(
     let client = parse_client(&client)?;
     let now = now_ms();
     let (since, limit) = (w.since(&state, now), w.limit());
+    let companies = state.companies.get();
     with_db(&state, move |c| {
-        stats::device(c, &client, since, now, limit)
+        stats::device(c, &client, since, now, limit, &companies)
     })
     .await?
     .map(Json)
@@ -404,12 +418,52 @@ async fn top_blocked(
     Query(w): Query<Window>,
 ) -> ApiResult<Json<Vec<stats::DomainCount>>> {
     let (since, limit) = (w.since(&state, now_ms()), w.limit());
-    Ok(Json(
-        with_db(&state, move |c| {
-            stats::top_domains(c, since, None, true, limit)
-        })
-        .await?,
-    ))
+    let mut rows = with_db(&state, move |c| {
+        stats::top_domains(c, since, None, true, limit)
+    })
+    .await?;
+    stats::label_companies(&mut rows, &state.companies.get());
+    Ok(Json(rows))
+}
+
+/// Tracking companies contacted in the window, across all devices, and
+/// where the company data comes from (for the required credit).
+async fn companies(
+    State(state): State<Arc<Dashboard>>,
+    Query(w): Query<Window>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let now = now_ms();
+    let (since, limit) = (w.since(&state, now), w.limit());
+    let companies = state.companies.get();
+    let duckduckgo = companies.from_duckduckgo();
+    let list = with_db(&state, move |c| {
+        stats::companies(
+            c,
+            since,
+            now + 1,
+            None,
+            &companies,
+            usize::try_from(limit).unwrap_or(20),
+        )
+    })
+    .await?;
+    Ok(Json(json!({ "companies": list, "duckduckgo": duckduckgo })))
+}
+
+/// A device's privacy report for the last 7 days, compared with the 7
+/// before.
+async fn report(
+    State(state): State<Arc<Dashboard>>,
+    Path(client): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let client = parse_client(&client)?;
+    let companies = state.companies.get();
+    let duckduckgo = companies.from_duckduckgo();
+    let report = with_db(&state, move |c| {
+        stats::report(c, &client, now_ms(), &companies)
+    })
+    .await?;
+    Ok(Json(json!({ "report": report, "duckduckgo": duckduckgo })))
 }
 
 async fn lists(State(state): State<Arc<Dashboard>>) -> ApiResult<Json<serde_json::Value>> {

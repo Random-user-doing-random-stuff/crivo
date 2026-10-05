@@ -24,7 +24,7 @@ companies are behind them.
 | 3 | Blocking and cache | Done |
 | 4 | Storage | Done |
 | 5 | Dashboard (core complete) | Done |
-| 6 | Extras: live feed, company reports, DNS-over-TLS | Live feed done |
+| 6 | Extras: live feed, company reports, DNS-over-TLS | Live feed, company reports done |
 | 7 | Deploy on a Raspberry Pi | |
 
 ## Layout
@@ -126,6 +126,22 @@ which device asked, for what, whether it was blocked, and how long it took.
 Pause it, or filter by device or to blocked queries only.
 
 ![Live query feed](docs/screenshots/live-light.png)
+
+**Who tracks you.** Crivo knows which company is behind each tracker
+domain, so the Trackers page shows which companies your devices talk to, how
+much of it was blocked, and what each company's trackers collect (device
+model, location, identifiers and so on). Every device has a weekly privacy
+report that compares with the week before, ready to print or save as a PDF.
+
+| | |
+|---|---|
+| ![Trackers by company](docs/screenshots/trackers-light.png) | ![Weekly privacy report](docs/screenshots/report-light.png) |
+
+Company data comes from DuckDuckGo's
+[Tracker Blocklists](https://github.com/duckduckgo/tracker-blocklists)
+(CC BY-NC-SA 4.0), downloaded at runtime and refreshed weekly, plus Crivo's
+own short list of app and smart-TV trackers those lists miss. Set
+`tracker_companies = false` to use only the built-in list.
 
 | | |
 |---|---|

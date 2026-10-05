@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
 
 use anyhow::Context;
 use crivo_proto::Name;
@@ -105,26 +104,7 @@ impl Blocklist {
 /// The blocklist the server is using right now. The dashboard builds a new
 /// [`Blocklist`] off to the side and swaps it in, so a query never waits for
 /// a list to be parsed.
-#[derive(Clone, Default)]
-pub struct LiveBlocklist(Arc<RwLock<Arc<Blocklist>>>);
-
-impl LiveBlocklist {
-    pub fn new(list: Blocklist) -> Self {
-        Self(Arc::new(RwLock::new(Arc::new(list))))
-    }
-
-    pub fn get(&self) -> Arc<Blocklist> {
-        // A panic while holding the lock cannot leave a half-written Arc.
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    pub fn replace(&self, list: Blocklist) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(list);
-    }
-}
+pub type LiveBlocklist = crate::live::Live<Blocklist>;
 
 /// Lowercase without a trailing dot, or `None` if it is not a valid name.
 ///

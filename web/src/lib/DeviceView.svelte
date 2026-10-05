@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, type DeviceDetail } from './api'
   import ActivityChart from './ActivityChart.svelte'
+  import CompanyList from './CompanyList.svelte'
   import DomainTable from './DomainTable.svelte'
   import StatTiles from './StatTiles.svelte'
   import { ago, count, percent } from './format'
@@ -74,6 +75,7 @@
     <div class="title">
       <h1>{detail?.device.name ?? 'Unnamed device'}</h1>
       <button class="btn small" onclick={startEdit}>{detail?.device.name ? 'Rename' : 'Name it'}</button>
+      <a class="btn small primary" href={`#/devices/${encodeURIComponent(client)}/report`}>Weekly report</a>
     </div>
   {/if}
   <p class="mono muted">{client}</p>
@@ -87,6 +89,10 @@
     <section class="card">
       <div class="card-title"><h2>Activity</h2></div>
       <ActivityChart series={detail.series} />
+    </section>
+    <section class="card">
+      <div class="card-title"><h2>Who tracks this device</h2></div>
+      <CompanyList rows={detail.companies} />
     </section>
     <div class="split">
       <section class="card">
