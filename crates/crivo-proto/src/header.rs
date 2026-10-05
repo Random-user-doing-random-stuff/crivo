@@ -34,6 +34,20 @@ pub struct Header {
     pub rcode: u8,
 }
 
+/// Response codes (RFC 1035 section 4.1.1).
+pub mod rcode {
+    pub const NOERROR: u8 = 0;
+    /// The server could not interpret the query.
+    pub const FORMERR: u8 = 1;
+    /// The server could not process the query, e.g. its upstream failed.
+    pub const SERVFAIL: u8 = 2;
+    /// The name does not exist.
+    pub const NXDOMAIN: u8 = 3;
+    /// The server does not support this kind of query.
+    pub const NOTIMP: u8 = 4;
+    pub const REFUSED: u8 = 5;
+}
+
 impl Header {
     /// Reads the ID and flags. The caller reads the four counts that follow.
     pub(crate) fn read(r: &mut Reader) -> Result<Self, Error> {
