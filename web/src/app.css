@@ -162,6 +162,7 @@ select {
   cursor: pointer;
   font-weight: 500;
   white-space: nowrap;
+  text-decoration: none;
 }
 
 .btn:hover {
@@ -279,4 +280,30 @@ td:last-child {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+
+/* Printing (weekly reports): plain white page, no app chrome. */
+@media print {
+  :root,
+  :root[data-theme='dark'] {
+    color-scheme: light;
+    --bg: #fff;
+    --surface: #fff;
+    --surface-2: #f0efec;
+    --border: #d9d8d4;
+    --grid: #e9e8e4;
+    --text: #0b0b0b;
+    --text-2: #52514e;
+    --text-3: #6b6a65;
+    --accent-ink: #1c5cab;
+    --allowed: #2a78d6;
+    --blocked: #eb6834;
+    --shadow: none;
+  }
+  .no-print {
+    display: none !important;
+  }
+  body {
+    font-size: 12px;
+  }
 }

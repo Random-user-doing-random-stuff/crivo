@@ -31,6 +31,35 @@ export interface DomainCount {
   queries: number
   blocked: number
   devices: number
+  company: string | null
+}
+
+export interface CompanyCount {
+  company: string
+  queries: number
+  blocked: number
+  devices: number
+  domains: string[]
+  /** What its trackers collect, e.g. `device_model`. */
+  collects: string[]
+}
+
+export interface Totals {
+  queries: number
+  blocked: number
+  tracker_queries: number
+  companies: number
+}
+
+export interface Report {
+  client: string
+  name: string | null
+  start: number
+  end: number
+  this_week: Totals
+  last_week: Totals
+  companies: CompanyCount[]
+  top_blocked: DomainCount[]
 }
 
 export interface DeviceDetail {
@@ -38,6 +67,7 @@ export interface DeviceDetail {
   top_domains: DomainCount[]
   top_blocked: DomainCount[]
   series: Bucket[]
+  companies: CompanyCount[]
 }
 
 export interface UrlList {
@@ -97,6 +127,10 @@ export const api = {
   clearDeviceName: (client: string) => request<void>('DELETE', `/api/devices/${enc(client)}`),
   topBlocked: (hours: number, limit = 10) =>
     request<DomainCount[]>('GET', `/api/top-blocked?hours=${hours}&limit=${limit}`),
+  companies: (hours: number) =>
+    request<{ companies: CompanyCount[]; duckduckgo: boolean }>('GET', `/api/companies?hours=${hours}&limit=50`),
+  report: (client: string) =>
+    request<{ report: Report; duckduckgo: boolean }>('GET', `/api/devices/${enc(client)}/report`),
   lists: () => request<Lists>('GET', '/api/lists'),
   addList: (url: string) => request<UrlList>('POST', '/api/lists', { url }),
   setListEnabled: (id: number, enabled: boolean) =>

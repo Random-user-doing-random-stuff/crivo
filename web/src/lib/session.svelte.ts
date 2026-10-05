@@ -16,10 +16,14 @@ export type Route =
   | { page: 'live' }
   | { page: 'devices' }
   | { page: 'device'; client: string }
+  | { page: 'report'; client: string }
+  | { page: 'trackers' }
   | { page: 'lists' }
 
 export function parseRoute(hash: string): Route {
-  const [page, arg] = hash.replace(/^#\/?/, '').split('/')
+  const [page, arg, sub] = hash.replace(/^#\/?/, '').split('/')
+  if (page === 'devices' && arg && sub === 'report') return { page: 'report', client: decodeURIComponent(arg) }
+  if (page === 'trackers') return { page: 'trackers' }
   if (page === 'devices' && arg) return { page: 'device', client: decodeURIComponent(arg) }
   if (page === 'devices') return { page: 'devices' }
   if (page === 'live') return { page: 'live' }

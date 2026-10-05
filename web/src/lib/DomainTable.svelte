@@ -34,6 +34,7 @@
                 <span class="text" title={row.domain}>{row.domain}</span>
                 {#if !blocked && row.blocked > 0}<span class="badge">blocked</span>{/if}
               </span>
+              {#if row.company}<span class="company">{row.company}</span>{/if}
               <span class="bar" aria-hidden="true">
                 <i style={`width:${(row.queries / max) * 100}%; background: var(${blocked ? '--blocked' : '--allowed'})`}></i>
               </span>
@@ -62,6 +63,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .company {
+    display: block;
+    font-size: 12px;
+    color: var(--text-3);
   }
   .bar {
     display: block;
