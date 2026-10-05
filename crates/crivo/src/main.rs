@@ -4,6 +4,7 @@ use anyhow::bail;
 use crivo::blocklist::Blocklist;
 use crivo::config::Config;
 use crivo::server::Server;
+use crivo::storage::Logger;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -29,7 +30,18 @@ async fn main() -> anyhow::Result<()> {
         lists = config.blocklists.len(),
         "blocklists loaded"
     );
-    let server = Server::bind(&config, blocklist).await?;
+    let logger = match &config.database {
+        Some(path) => {
+            let logger = Logger::start(path, config.retention_days)?;
+            info!(database = %path.display(), retention_days = config.retention_days, "query logging on");
+            logger
+        }
+        None => {
+            info!("query logging off: no database in the config");
+            Logger::disabled()
+        }
+    };
+    let server = Server::bind(&config, blocklist, logger).await?;
     info!(listen = %server.local_addr()?, upstream = %config.upstream, "crivo is running");
     server.run().await;
     Ok(())

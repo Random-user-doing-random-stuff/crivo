@@ -25,6 +25,12 @@ pub struct Config {
     pub block_response: BlockResponse,
     /// Maximum number of cached answers. 0 disables the cache.
     pub cache_size: usize,
+    /// SQLite file for the query log. Relative to the config file. No
+    /// database means no logging.
+    pub database: Option<PathBuf>,
+    /// Days individual queries are kept before being rolled up into daily
+    /// counts and deleted.
+    pub retention_days: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -47,6 +53,8 @@ impl Default for Config {
             allowlist: Vec::new(),
             block_response: BlockResponse::NullIp,
             cache_size: 10_000,
+            database: None,
+            retention_days: 7,
         }
     }
 }
@@ -60,6 +68,9 @@ impl Config {
         let dir = path.parent().unwrap_or(Path::new("."));
         for list in &mut config.blocklists {
             *list = dir.join(&list);
+        }
+        if let Some(db) = &mut config.database {
+            *db = dir.join(&db);
         }
         Ok(config)
     }
@@ -75,6 +86,9 @@ impl Config {
         }
         if config.upstream_timeout_ms == 0 {
             bail!("upstream_timeout_ms must be greater than 0");
+        }
+        if config.retention_days == 0 {
+            bail!("retention_days must be at least 1");
         }
         Ok(config)
     }
@@ -176,17 +190,22 @@ mod tests {
     }
 
     #[test]
-    fn load_resolves_blocklists_relative_to_the_config_file() {
+    fn load_resolves_paths_relative_to_the_config_file() {
         let dir = std::env::temp_dir().join(format!("crivo-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("crivo.toml");
-        std::fs::write(&path, "blocklists = [\"ads.txt\", \"/etc/abs.txt\"]").unwrap();
+        std::fs::write(
+            &path,
+            "blocklists = [\"ads.txt\", \"/etc/abs.txt\"]\ndatabase = \"data/crivo.db\"",
+        )
+        .unwrap();
         let config = Config::load(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             config.blocklists,
             [dir.join("ads.txt"), PathBuf::from("/etc/abs.txt")]
         );
+        assert_eq!(config.database, Some(dir.join("data/crivo.db")));
     }
 
     #[test]
@@ -194,5 +213,6 @@ mod tests {
         assert!(Config::parse("lisen = \"127.0.0.1:53\"").is_err());
         assert!(Config::parse("listen = \"not an address\"").is_err());
         assert!(Config::parse("upstream_timeout_ms = 0").is_err());
+        assert!(Config::parse("retention_days = 0").is_err());
     }
 }

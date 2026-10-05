@@ -9,6 +9,7 @@ use std::time::Duration;
 use crivo::blocklist::Blocklist;
 use crivo::config::{BlockResponse, Config};
 use crivo::server::Server;
+use crivo::storage::Logger;
 use crivo_proto::{Header, Message, Name, Question, RData, Record, class, rcode, rtype};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -123,7 +124,9 @@ async fn crivo(upstream: SocketAddr) -> SocketAddr {
 }
 
 async fn start(config: Config, blocklist: Blocklist) -> SocketAddr {
-    let server = Server::bind(&config, blocklist).await.unwrap();
+    let server = Server::bind(&config, blocklist, Logger::disabled())
+        .await
+        .unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(server.run());
     addr
@@ -437,4 +440,60 @@ async fn failures_are_not_cached() {
         assert_eq!(reply.header.rcode, rcode::SERVFAIL);
     }
     assert_eq!(queries.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn answered_queries_are_logged_to_sqlite_with_their_outcome() {
+    let dir = std::env::temp_dir().join(format!("crivo-server-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("crivo.db");
+
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let logger = Logger::start(&db, 7).unwrap();
+    let server = Server::bind(&test_config(upstream), tracker_blocklist(), logger)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(server.run());
+
+    for (id, name) in [
+        (1, "Example.COM"),
+        (2, "example.com"),
+        (3, "ads.tracker.example"),
+    ] {
+        udp_exchange(addr, &query(id, name).to_bytes().unwrap())
+            .await
+            .unwrap();
+    }
+    // Junk is not logged: it has no domain.
+    assert!(udp_exchange(addr, b"junk").await.is_none());
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows: Vec<(String, i64, i64)> = Vec::new();
+    for _ in 0..50 {
+        let mut stmt = conn
+            .prepare("SELECT domain, qtype, outcome FROM queries ORDER BY id")
+            .unwrap();
+        rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        if rows.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let expected = [
+        ("example.com".to_string(), 1, 0),         // forwarded
+        ("example.com".to_string(), 1, 1),         // cached
+        ("ads.tracker.example".to_string(), 1, 2), // blocked
+    ];
+    assert_eq!(rows, expected);
+    let client: String = conn
+        .query_row("SELECT client FROM queries LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(client, "127.0.0.1");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
