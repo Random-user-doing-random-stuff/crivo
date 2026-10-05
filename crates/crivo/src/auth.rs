@@ -81,33 +81,28 @@ impl Sessions {
     }
 }
 
-/// Counts failed logins per address. After `MAX_FAILURES`, that address is
-/// refused until `LOCKOUT` has passed since its first failure.
+/// Counts login attempts per address. An attempt counts as soon as it
+/// starts, before the password is checked, so firing many requests at once
+/// gets no more guesses than sending them one by one. A successful login
+/// clears the count. After `MAX_FAILURES` attempts, that address is refused
+/// until `LOCKOUT` has passed since its first attempt.
 #[derive(Default)]
 pub struct LoginLimiter(Mutex<HashMap<IpAddr, (u32, Instant)>>);
 
 impl LoginLimiter {
-    /// `Err(wait)` if `ip` is locked out.
-    pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
-        let mut map = self.lock();
-        let Some(&(failures, since)) = map.get(&ip) else {
-            return Ok(());
-        };
-        let elapsed = now.duration_since(since);
-        if elapsed >= LOCKOUT {
-            map.remove(&ip);
-            Ok(())
-        } else if failures >= MAX_FAILURES {
-            Err(LOCKOUT - elapsed)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn failed(&self, ip: IpAddr, now: Instant) {
+    /// Records an attempt from `ip`, or returns `Err(wait)` if it is locked
+    /// out (in which case nothing is recorded).
+    pub fn attempt(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
         let mut map = self.lock();
         let entry = map.entry(ip).or_insert((0, now));
+        let elapsed = now.duration_since(entry.1);
+        if elapsed >= LOCKOUT {
+            *entry = (0, now);
+        } else if entry.0 >= MAX_FAILURES {
+            return Err(LOCKOUT - elapsed);
+        }
         entry.0 += 1;
+        Ok(())
     }
 
     pub fn succeeded(&self, ip: IpAddr) {
@@ -158,33 +153,35 @@ mod tests {
     }
 
     #[test]
-    fn limiter_locks_out_after_repeated_failures() {
+    fn limiter_locks_out_after_repeated_attempts() {
         let limiter = LoginLimiter::default();
         let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9));
         let other = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
         let t0 = Instant::now();
         for _ in 0..MAX_FAILURES {
-            assert!(limiter.check(ip, t0).is_ok());
-            limiter.failed(ip, t0);
+            assert!(limiter.attempt(ip, t0).is_ok());
         }
-        assert!(limiter.check(ip, t0).is_err());
+        // The next attempt is refused before any password is checked, even
+        // if the earlier ones are all still in flight.
+        assert!(limiter.attempt(ip, t0).is_err());
         assert!(
-            limiter.check(other, t0).is_ok(),
+            limiter.attempt(other, t0).is_ok(),
             "other addresses are unaffected"
         );
-        assert!(limiter.check(ip, t0 + LOCKOUT).is_ok(), "lockout ends");
+        assert!(limiter.attempt(ip, t0 + LOCKOUT).is_ok(), "lockout ends");
     }
 
     #[test]
-    fn success_clears_failures() {
+    fn success_clears_attempts() {
         let limiter = LoginLimiter::default();
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let t0 = Instant::now();
         for _ in 0..MAX_FAILURES - 1 {
-            limiter.failed(ip, t0);
+            limiter.attempt(ip, t0).unwrap();
         }
         limiter.succeeded(ip);
-        limiter.failed(ip, t0);
-        assert!(limiter.check(ip, t0).is_ok());
+        for _ in 0..MAX_FAILURES {
+            assert!(limiter.attempt(ip, t0).is_ok());
+        }
     }
 }

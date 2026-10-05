@@ -540,3 +540,25 @@ async fn feed_streams_queries_live_and_ends_with_the_session() {
     .expect("feed must end after logout");
     assert!(!rest.contains("after-logout.example"), "{rest}");
 }
+
+// A burst of wrong passwords gets exactly five tries. (Whether the requests
+// overlap here depends on timing; the guarantee that attempts are counted
+// before the slow password check is tested on `LoginLimiter` itself.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_wrong_logins_get_no_more_guesses() {
+    let d = Arc::new(start("concurrent-login").await);
+    let attempts = (0..40).map(|_| {
+        let d = d.clone();
+        tokio::spawn(async move { d.login("wrong password").await.0 })
+    });
+    let mut unauthorized = 0;
+    let mut limited = 0;
+    for a in attempts {
+        match a.await.unwrap() {
+            StatusCode::UNAUTHORIZED => unauthorized += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!((unauthorized, limited), (5, 35));
+}
