@@ -1,0 +1,13 @@
+# Crivo configuration. Every field is optional; the values below are the defaults.
+
+# Where Crivo answers DNS queries, over both UDP and TCP.
+# Must be a loopback or private LAN address: Crivo refuses public addresses
+# and 0.0.0.0 so it can never become an open resolver.
+# Development uses port 5300 because systemd-resolved already owns port 53.
+listen = "127.0.0.1:5300"
+
+# Where queries that are not blocked are forwarded.
+upstream = "1.1.1.1:53"
+
+# How long to wait for the upstream before answering SERVFAIL.
+upstream_timeout_ms = 2000
