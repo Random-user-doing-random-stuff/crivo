@@ -30,7 +30,7 @@ const IDLE_WAKEUP: Duration = Duration::from_secs(1);
 /// How often old rows are aggregated and deleted.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const DAY_MS: i64 = 86_400_000;
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS queries (
@@ -52,6 +52,25 @@ const SCHEMA: &str = "
         count   INTEGER NOT NULL,
         PRIMARY KEY (day, client, domain, blocked)
     ) WITHOUT ROWID;
+
+    -- Version 2: state managed from the dashboard.
+    CREATE TABLE IF NOT EXISTS devices (
+        client TEXT PRIMARY KEY,              -- IP address
+        name   TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS allowlist (
+        domain TEXT PRIMARY KEY               -- lowercase, no trailing dot
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS blocklists (
+        id         INTEGER PRIMARY KEY,
+        url        TEXT    NOT NULL UNIQUE,
+        enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        domains    INTEGER NOT NULL DEFAULT 0, -- domains read from the last download
+        updated_at INTEGER,                    -- Unix ms of the last successful download
+        error      TEXT                        -- last download error, if any
+    );
 ";
 
 /// What happened to a query. Stored as its number.
@@ -132,7 +151,8 @@ impl Logger {
 }
 
 /// Opens the database in WAL mode, so the dashboard can read while the
-/// writer writes, and creates the schema.
+/// writer writes, and creates or upgrades the schema. Every statement in the
+/// schema is `IF NOT EXISTS`, so a version 1 database upgrades in place.
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     let conn =
         Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
@@ -140,6 +160,9 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     // can lose the last moments of logs, never corrupt the database.
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // The writer thread and the dashboard both write; wait for each other's
+    // locks instead of failing.
+    conn.busy_timeout(Duration::from_secs(5))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         bail!(
@@ -434,11 +457,25 @@ mod tests {
         drop(conn);
         let err = open(&path).unwrap_err();
         assert!(err.to_string().contains("newer than this Crivo"), "{err}");
-        // Opening an up-to-date database again is fine.
+        // Opening an up-to-date database again is fine, and so is upgrading
+        // from version 1 (only `queries` and `daily_stats`).
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         let path = temp_db("reopen");
         drop(open(&path).unwrap());
         assert!(open(&path).is_ok());
+        let v1 = Connection::open(&path).unwrap();
+        v1.execute_batch("DROP TABLE devices; DROP TABLE allowlist; DROP TABLE blocklists; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(v1);
+        let upgraded = open(&path).unwrap();
+        let tables: i64 = upgraded
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('devices', 'allowlist', 'blocklists')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

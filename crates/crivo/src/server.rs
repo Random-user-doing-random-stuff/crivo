@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::blocklist::Blocklist;
+use crate::blocklist::LiveBlocklist;
 use crate::cache::Cache;
 use crate::config::{BlockResponse, Config};
 use crate::storage::{Logger, Outcome, QueryLog, now_ms};
@@ -50,7 +50,7 @@ impl Server {
     /// Binds the UDP socket and TCP listener on the configured address.
     pub async fn bind(
         config: &Config,
-        blocklist: Blocklist,
+        blocklist: LiveBlocklist,
         logger: Logger,
     ) -> anyhow::Result<Self> {
         let udp = UdpSocket::bind(config.listen)
@@ -176,7 +176,7 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), msg: &[u8]) -> io::
 struct Resolver {
     upstream: SocketAddr,
     timeout: Duration,
-    blocklist: Blocklist,
+    blocklist: LiveBlocklist,
     block_response: BlockResponse,
     cache: Mutex<Cache>,
     logger: Logger,
@@ -228,7 +228,7 @@ impl Resolver {
             });
         };
 
-        if self.blocklist.is_blocked(&question.name) {
+        if self.blocklist.get().is_blocked(&question.name) {
             log(Outcome::Blocked);
             return self.blocked_reply(&msg).to_bytes().ok();
         }

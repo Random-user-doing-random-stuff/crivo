@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use crivo::blocklist::Blocklist;
+use crivo::blocklist::LiveBlocklist;
 use crivo::config::Config;
 use crivo::server::Server;
 use crivo::storage::Logger;
@@ -150,7 +150,7 @@ async fn run(
         cache_size: if mode.cache { 10_000 } else { 0 },
         ..Config::default()
     };
-    let server = Server::bind(&config, Blocklist::default(), logger.clone()).await?;
+    let server = Server::bind(&config, LiveBlocklist::default(), logger.clone()).await?;
     let addr = server.local_addr()?;
     let task = tokio::spawn(server.run());
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crivo::blocklist::Blocklist;
+use crivo::blocklist::{Blocklist, LiveBlocklist};
 use crivo::config::{BlockResponse, Config};
 use crivo::server::Server;
 use crivo::storage::Logger;
@@ -124,7 +124,7 @@ async fn crivo(upstream: SocketAddr) -> SocketAddr {
 }
 
 async fn start(config: Config, blocklist: Blocklist) -> SocketAddr {
-    let server = Server::bind(&config, blocklist, Logger::disabled())
+    let server = Server::bind(&config, LiveBlocklist::new(blocklist), Logger::disabled())
         .await
         .unwrap();
     let addr = server.local_addr().unwrap();
@@ -451,9 +451,13 @@ async fn answered_queries_are_logged_to_sqlite_with_their_outcome() {
 
     let (upstream, _) = fake_upstream(Upstream::Answers).await;
     let logger = Logger::start(&db, 7).unwrap();
-    let server = Server::bind(&test_config(upstream), tracker_blocklist(), logger)
-        .await
-        .unwrap();
+    let server = Server::bind(
+        &test_config(upstream),
+        LiveBlocklist::new(tracker_blocklist()),
+        logger,
+    )
+    .await
+    .unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(server.run());
 

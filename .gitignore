@@ -10,3 +10,7 @@ GATES.md
 *.db
 *.db-shm
 *.db-wal
+
+# Local config with secrets, and downloaded blocklists
+crivo.local.toml
+crivo-lists/
