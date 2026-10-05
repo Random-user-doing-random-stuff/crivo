@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::bail;
+use crivo::blocklist::Blocklist;
 use crivo::config::Config;
 use crivo::server::Server;
 use tracing::info;
@@ -22,7 +23,13 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .map_or_else(|| PathBuf::from("crivo.toml"), PathBuf::from);
     let config = Config::load(&path)?;
-    let server = Server::bind(&config).await?;
+    let blocklist = Blocklist::load(&config.blocklists, &config.allowlist)?;
+    info!(
+        domains = blocklist.len(),
+        lists = config.blocklists.len(),
+        "blocklists loaded"
+    );
+    let server = Server::bind(&config, blocklist).await?;
     info!(listen = %server.local_addr()?, upstream = %config.upstream, "crivo is running");
     server.run().await;
     Ok(())

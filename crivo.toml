@@ -1,4 +1,5 @@
-# Crivo configuration. Every field is optional; the values below are the defaults.
+# Crivo configuration. Every field is optional; apart from `blocklists`,
+# the values below are the defaults.
 
 # Where Crivo answers DNS queries, over both UDP and TCP.
 # Must be a loopback or private LAN address: Crivo refuses public addresses
@@ -11,3 +12,17 @@ upstream = "1.1.1.1:53"
 
 # How long to wait for the upstream before answering SERVFAIL.
 upstream_timeout_ms = 2000
+
+# Hosts-format blocklists ("0.0.0.0 ads.example.com" or one domain per line).
+# A listed domain blocks all its subdomains too. Relative paths are relative
+# to this file.
+blocklists = ["lists/starter.txt"]
+
+# Domains that are never blocked, nor their subdomains, whatever the lists say.
+allowlist = []
+
+# What blocked queries get back: "null_ip" (0.0.0.0 / ::) or "nxdomain".
+block_response = "null_ip"
+
+# Maximum number of cached answers. 0 disables the cache.
+cache_size = 10000

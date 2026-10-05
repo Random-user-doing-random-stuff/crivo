@@ -1,9 +1,13 @@
-//! Forwarding tests against a fake upstream on localhost. No internet needed.
+//! Server tests (forwarding, blocking, caching) against a fake upstream on
+//! localhost. No internet needed.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crivo::config::Config;
+use crivo::blocklist::Blocklist;
+use crivo::config::{BlockResponse, Config};
 use crivo::server::Server;
 use crivo_proto::{Header, Message, Name, Question, RData, Record, class, rcode, rtype};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,17 +54,21 @@ fn answer(query: &Message, ip: Ipv4Addr, id: u16) -> Vec<u8> {
     .unwrap()
 }
 
-/// Starts a fake upstream on one port for both UDP and TCP.
-async fn fake_upstream(behaviour: Upstream) -> SocketAddr {
+/// Starts a fake upstream on one port for both UDP and TCP. Returns its
+/// address and a count of the queries it has received.
+async fn fake_upstream(behaviour: Upstream) -> (SocketAddr, Arc<AtomicUsize>) {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = udp.local_addr().unwrap();
     let tcp = TcpListener::bind(addr).await.unwrap();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let (udp_count, tcp_count) = (queries.clone(), queries.clone());
 
     tokio::spawn(async move {
         let mut buf = vec![0; 65535];
         loop {
             let (len, from) = udp.recv_from(&mut buf).await.unwrap();
             let query = Message::parse(&buf[..len]).unwrap();
+            udp_count.fetch_add(1, Ordering::SeqCst);
             let id = query.header.id;
             match behaviour {
                 Upstream::Silent => {}
@@ -83,9 +91,11 @@ async fn fake_upstream(behaviour: Upstream) -> SocketAddr {
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = tcp.accept().await.unwrap();
+            let count = tcp_count.clone();
             tokio::spawn(async move {
                 let query = read_frame(&mut stream).await;
                 let query = Message::parse(&query).unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
                 if let Upstream::Answers = behaviour {
                     write_frame(&mut stream, &answer(&query, TCP_ANSWER, query.header.id)).await;
                 }
@@ -95,17 +105,25 @@ async fn fake_upstream(behaviour: Upstream) -> SocketAddr {
         }
     });
 
-    addr
+    (addr, queries)
+}
+
+fn test_config(upstream: SocketAddr) -> Config {
+    Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream,
+        upstream_timeout_ms: 300,
+        ..Config::default()
+    }
 }
 
 /// Starts Crivo on a free localhost port, forwarding to `upstream`.
 async fn crivo(upstream: SocketAddr) -> SocketAddr {
-    let config = Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        upstream,
-        upstream_timeout_ms: 300,
-    };
-    let server = Server::bind(&config).await.unwrap();
+    start(test_config(upstream), Blocklist::default()).await
+}
+
+async fn start(config: Config, blocklist: Blocklist) -> SocketAddr {
+    let server = Server::bind(&config, blocklist).await.unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(server.run());
     addr
@@ -167,7 +185,7 @@ fn only_a(reply: &Message) -> Ipv4Addr {
 
 #[tokio::test]
 async fn udp_query_is_forwarded() {
-    let server = crivo(fake_upstream(Upstream::Answers).await).await;
+    let server = crivo(fake_upstream(Upstream::Answers).await.0).await;
     let q = query(0x1234, "example.com");
     let reply = udp_exchange(server, &q.to_bytes().unwrap()).await.unwrap();
     assert_eq!(reply.header.id, 0x1234);
@@ -178,7 +196,7 @@ async fn udp_query_is_forwarded() {
 
 #[tokio::test]
 async fn tcp_queries_are_forwarded_over_tcp_on_one_connection() {
-    let server = crivo(fake_upstream(Upstream::Answers).await).await;
+    let server = crivo(fake_upstream(Upstream::Answers).await.0).await;
     let mut stream = TcpStream::connect(server).await.unwrap();
     for (id, name) in [(1, "example.com"), (2, "example.org")] {
         write_frame(&mut stream, &query(id, name).to_bytes().unwrap()).await;
@@ -191,7 +209,7 @@ async fn tcp_queries_are_forwarded_over_tcp_on_one_connection() {
 
 #[tokio::test]
 async fn silent_upstream_gives_servfail() {
-    let server = crivo(fake_upstream(Upstream::Silent).await).await;
+    let server = crivo(fake_upstream(Upstream::Silent).await.0).await;
     let q = query(7, "example.com");
     let reply = udp_exchange(server, &q.to_bytes().unwrap()).await.unwrap();
     assert_eq!(reply.header.id, 7);
@@ -222,7 +240,7 @@ async fn unreachable_upstream_gives_servfail() {
 
 #[tokio::test]
 async fn spoofed_reply_with_wrong_id_is_ignored() {
-    let server = crivo(fake_upstream(Upstream::SpoofsFirst).await).await;
+    let server = crivo(fake_upstream(Upstream::SpoofsFirst).await.0).await;
     let reply = udp_exchange(server, &query(42, "example.com").to_bytes().unwrap())
         .await
         .unwrap();
@@ -232,7 +250,7 @@ async fn spoofed_reply_with_wrong_id_is_ignored() {
 
 #[tokio::test]
 async fn malformed_query_gets_formerr() {
-    let server = crivo(fake_upstream(Upstream::Answers).await).await;
+    let server = crivo(fake_upstream(Upstream::Answers).await.0).await;
     // A header that promises one question, with no question after it.
     let bytes = [0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     let reply = udp_exchange(server, &bytes).await.unwrap();
@@ -242,7 +260,7 @@ async fn malformed_query_gets_formerr() {
 
 #[tokio::test]
 async fn query_without_exactly_one_question_gets_formerr() {
-    let server = crivo(fake_upstream(Upstream::Answers).await).await;
+    let server = crivo(fake_upstream(Upstream::Answers).await.0).await;
     let mut q = query(5, "example.com");
     q.questions.push(q.questions[0].clone());
     let reply = udp_exchange(server, &q.to_bytes().unwrap()).await.unwrap();
@@ -255,7 +273,7 @@ async fn query_without_exactly_one_question_gets_formerr() {
 
 #[tokio::test]
 async fn non_standard_opcode_gets_notimp() {
-    let server = crivo(fake_upstream(Upstream::Answers).await).await;
+    let server = crivo(fake_upstream(Upstream::Answers).await.0).await;
     let mut q = query(6, "example.com");
     q.header.opcode = 2; // STATUS
     let reply = udp_exchange(server, &q.to_bytes().unwrap()).await.unwrap();
@@ -264,7 +282,7 @@ async fn non_standard_opcode_gets_notimp() {
 
 #[tokio::test]
 async fn junk_and_responses_get_no_reply() {
-    let server = crivo(fake_upstream(Upstream::Answers).await).await;
+    let server = crivo(fake_upstream(Upstream::Answers).await.0).await;
     assert!(udp_exchange(server, b"hi").await.is_none());
 
     let mut response = query(8, "example.com");
@@ -281,4 +299,142 @@ async fn junk_and_responses_get_no_reply() {
             .await
             .is_some()
     );
+}
+
+fn query_type(id: u16, name: &str, qtype: u16) -> Message {
+    let mut q = query(id, name);
+    q.questions[0].qtype = qtype;
+    q
+}
+
+fn tracker_blocklist() -> Blocklist {
+    let mut list = Blocklist::default();
+    list.add_hosts("0.0.0.0 tracker.example");
+    list.allow("cdn.tracker.example");
+    list
+}
+
+#[tokio::test]
+async fn blocked_domains_get_null_ips_without_reaching_the_upstream() {
+    let (upstream, queries) = fake_upstream(Upstream::Answers).await;
+    let server = start(test_config(upstream), tracker_blocklist()).await;
+
+    let reply = udp_exchange(server, &query(1, "ads.Tracker.example").to_bytes().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reply.header.id, 1);
+    assert_eq!(reply.header.rcode, rcode::NOERROR);
+    assert_eq!(only_a(&reply), Ipv4Addr::UNSPECIFIED);
+
+    let reply = udp_exchange(
+        server,
+        &query_type(2, "tracker.example", rtype::AAAA)
+            .to_bytes()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(reply.answers.as_slice(), [Record { data: RData::Aaaa(ip), .. }] if *ip == Ipv6Addr::UNSPECIFIED)
+    );
+
+    // Other types get NOERROR with no records.
+    let reply = udp_exchange(
+        server,
+        &query_type(3, "tracker.example", rtype::MX)
+            .to_bytes()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.header.rcode, rcode::NOERROR);
+    assert!(reply.answers.is_empty());
+
+    assert_eq!(queries.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn nxdomain_block_response() {
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let config = Config {
+        block_response: BlockResponse::Nxdomain,
+        ..test_config(upstream)
+    };
+    let server = start(config, tracker_blocklist()).await;
+    let reply = udp_exchange(server, &query(1, "tracker.example").to_bytes().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reply.header.rcode, rcode::NXDOMAIN);
+    assert!(reply.answers.is_empty());
+}
+
+#[tokio::test]
+async fn allowlisted_and_unlisted_domains_are_forwarded() {
+    let (upstream, queries) = fake_upstream(Upstream::Answers).await;
+    let server = start(test_config(upstream), tracker_blocklist()).await;
+    for name in ["img.cdn.tracker.example", "example.com"] {
+        let reply = udp_exchange(server, &query(1, name).to_bytes().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(only_a(&reply), UDP_ANSWER, "{name}");
+    }
+    assert_eq!(queries.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn repeated_query_is_answered_from_the_cache() {
+    let (upstream, queries) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+
+    let first = udp_exchange(server, &query(1, "example.com").to_bytes().unwrap())
+        .await
+        .unwrap();
+    let q = query(2, "EXAMPLE.com");
+    let second = udp_exchange(server, &q.to_bytes().unwrap()).await.unwrap();
+
+    assert_eq!(
+        queries.load(Ordering::SeqCst),
+        1,
+        "second query must not reach the upstream"
+    );
+    assert_eq!(second.header.id, 2);
+    assert_eq!(second.questions, q.questions, "client's own case is echoed");
+    assert_eq!(only_a(&second), only_a(&first));
+    assert!(second.answers[0].ttl <= first.answers[0].ttl);
+
+    // The cache is shared between UDP and TCP.
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    write_frame(&mut stream, &query(3, "example.com").to_bytes().unwrap()).await;
+    let reply = Message::parse(&read_frame(&mut stream).await).unwrap();
+    assert_eq!(only_a(&reply), UDP_ANSWER);
+    assert_eq!(queries.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cache_size_zero_always_forwards() {
+    let (upstream, queries) = fake_upstream(Upstream::Answers).await;
+    let config = Config {
+        cache_size: 0,
+        ..test_config(upstream)
+    };
+    let server = start(config, Blocklist::default()).await;
+    for id in 0..3 {
+        udp_exchange(server, &query(id, "example.com").to_bytes().unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(queries.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn failures_are_not_cached() {
+    let (upstream, queries) = fake_upstream(Upstream::Silent).await;
+    let server = crivo(upstream).await;
+    for id in 0..2 {
+        let reply = udp_exchange(server, &query(id, "example.com").to_bytes().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply.header.rcode, rcode::SERVFAIL);
+    }
+    assert_eq!(queries.load(Ordering::SeqCst), 2);
 }

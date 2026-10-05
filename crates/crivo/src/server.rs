@@ -1,5 +1,6 @@
-//! The DNS server: receives queries over UDP and TCP and forwards them to the
-//! upstream over the same transport.
+//! The DNS server: receives queries over UDP and TCP, answers blocked
+//! domains itself, serves cached answers, and forwards everything else to
+//! the upstream over the same transport.
 //!
 //! A UDP client whose answer comes back truncated (TC bit) retries over TCP,
 //! and that retry is forwarded over TCP too, so large answers get through
@@ -7,22 +8,30 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use crivo_proto::{Header, Message, rcode};
+use crivo_proto::{Header, Message, RData, Record, rcode, rtype};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::config::Config;
+use crate::blocklist::Blocklist;
+use crate::cache::Cache;
+use crate::config::{BlockResponse, Config};
 
 /// Largest DNS message: the 16-bit length limit of TCP framing.
 const MAX_MESSAGE: usize = 65535;
 /// A TCP client that sends nothing for this long is disconnected.
 const TCP_IDLE: Duration = Duration::from_secs(10);
+/// UDP payload limit for clients that do not advertise one with EDNS.
+const CLASSIC_UDP_LIMIT: usize = 512;
+/// TTL of blocked answers. Short, so unblocking a domain takes effect soon.
+const BLOCKED_TTL: u32 = 60;
+/// Type of the EDNS OPT pseudo-record.
+const OPT: u16 = 41;
 
 #[derive(Debug, Clone, Copy)]
 enum Transport {
@@ -33,12 +42,12 @@ enum Transport {
 pub struct Server {
     udp: UdpSocket,
     tcp: TcpListener,
-    forwarder: Arc<Forwarder>,
+    resolver: Arc<Resolver>,
 }
 
 impl Server {
     /// Binds the UDP socket and TCP listener on the configured address.
-    pub async fn bind(config: &Config) -> anyhow::Result<Self> {
+    pub async fn bind(config: &Config, blocklist: Blocklist) -> anyhow::Result<Self> {
         let udp = UdpSocket::bind(config.listen)
             .await
             .with_context(|| format!("binding UDP {}", config.listen))?;
@@ -51,9 +60,12 @@ impl Server {
         Ok(Self {
             udp,
             tcp,
-            forwarder: Arc::new(Forwarder {
+            resolver: Arc::new(Resolver {
                 upstream: config.upstream,
                 timeout: config.upstream_timeout(),
+                blocklist,
+                block_response: config.block_response,
+                cache: Mutex::new(Cache::new(config.cache_size)),
             }),
         })
     }
@@ -64,13 +76,13 @@ impl Server {
 
     /// Serves queries until the process exits.
     pub async fn run(self) {
-        let udp = serve_udp(Arc::new(self.udp), self.forwarder.clone());
-        let tcp = serve_tcp(self.tcp, self.forwarder);
+        let udp = serve_udp(Arc::new(self.udp), self.resolver.clone());
+        let tcp = serve_tcp(self.tcp, self.resolver);
         tokio::join!(udp, tcp);
     }
 }
 
-async fn serve_udp(socket: Arc<UdpSocket>, forwarder: Arc<Forwarder>) {
+async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     let mut buf = vec![0; MAX_MESSAGE];
     loop {
         let (len, client) = match socket.recv_from(&mut buf).await {
@@ -81,11 +93,11 @@ async fn serve_udp(socket: Arc<UdpSocket>, forwarder: Arc<Forwarder>) {
             }
         };
         let query = buf[..len].to_vec();
-        let (socket, forwarder) = (socket.clone(), forwarder.clone());
+        let (socket, resolver) = (socket.clone(), resolver.clone());
         // ponytail: one task per query with no cap; add a semaphore if a
         // flood on the LAN ever becomes a real concern.
         tokio::spawn(async move {
-            if let Some(response) = forwarder.handle(&query, client, Transport::Udp).await
+            if let Some(response) = resolver.handle(&query, client, Transport::Udp).await
                 && let Err(e) = socket.send_to(&response, client).await
             {
                 debug!(%client, "UDP send failed: {e}");
@@ -94,7 +106,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, forwarder: Arc<Forwarder>) {
     }
 }
 
-async fn serve_tcp(listener: TcpListener, forwarder: Arc<Forwarder>) {
+async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
     loop {
         let (stream, client) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -105,9 +117,9 @@ async fn serve_tcp(listener: TcpListener, forwarder: Arc<Forwarder>) {
                 continue;
             }
         };
-        let forwarder = forwarder.clone();
+        let resolver = resolver.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_tcp_connection(stream, client, &forwarder).await {
+            if let Err(e) = serve_tcp_connection(stream, client, &resolver).await {
                 debug!(%client, "TCP connection ended: {e}");
             }
         });
@@ -119,7 +131,7 @@ async fn serve_tcp(listener: TcpListener, forwarder: Arc<Forwarder>) {
 async fn serve_tcp_connection(
     mut stream: TcpStream,
     client: SocketAddr,
-    forwarder: &Forwarder,
+    resolver: &Resolver,
 ) -> io::Result<()> {
     loop {
         let query = match timeout(TCP_IDLE, read_frame(&mut stream)).await {
@@ -127,7 +139,7 @@ async fn serve_tcp_connection(
             Ok(Ok(None)) | Err(_) => return Ok(()),
             Ok(Err(e)) => return Err(e),
         };
-        if let Some(response) = forwarder.handle(&query, client, Transport::Tcp).await {
+        if let Some(response) = resolver.handle(&query, client, Transport::Tcp).await {
             write_frame(&mut stream, &response).await?;
         }
     }
@@ -155,12 +167,15 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), msg: &[u8]) -> io::
     stream.write_all(&frame).await
 }
 
-struct Forwarder {
+struct Resolver {
     upstream: SocketAddr,
     timeout: Duration,
+    blocklist: Blocklist,
+    block_response: BlockResponse,
+    cache: Mutex<Cache>,
 }
 
-impl Forwarder {
+impl Resolver {
     /// Returns the bytes to send back to the client, or `None` to stay silent.
     async fn handle(
         &self,
@@ -181,11 +196,35 @@ impl Forwarder {
             return None;
         }
         if msg.header.opcode != 0 {
-            return error_reply(&msg, rcode::NOTIMP);
+            return reply_to(&msg, rcode::NOTIMP).to_bytes().ok();
         }
         let [question] = msg.questions.as_slice() else {
-            return error_reply(&msg, rcode::FORMERR);
+            return reply_to(&msg, rcode::FORMERR).to_bytes().ok();
         };
+        let log = |outcome: &str| {
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            debug!(%client, name = %question.name, qtype = question.qtype, ?transport, elapsed_ms, "{outcome}");
+        };
+
+        if self.blocklist.is_blocked(&question.name) {
+            log("blocked");
+            return self.blocked_reply(&msg).to_bytes().ok();
+        }
+
+        let limit = match transport {
+            Transport::Udp => udp_limit(&msg),
+            Transport::Tcp => MAX_MESSAGE,
+        };
+        let cached = self.cache().get(&msg, Instant::now());
+        // A cached answer too big for this client's UDP limit is fetched
+        // again instead, so the upstream can truncate it properly.
+        if let Some(bytes) = cached
+            .and_then(|m| m.to_bytes().ok())
+            .filter(|b| b.len() <= limit)
+        {
+            log("cache hit");
+            return Some(bytes);
+        }
 
         let forward = async {
             match transport {
@@ -198,28 +237,53 @@ impl Forwarder {
             Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
         };
         match result {
-            Ok(response) => {
-                debug!(
-                    %client,
-                    name = %question.name,
-                    qtype = question.qtype,
-                    ?transport,
-                    elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
-                    "forwarded"
-                );
-                Some(response)
+            Ok((bytes, response)) => {
+                self.cache().insert(response, Instant::now());
+                log("forwarded");
+                Some(bytes)
             }
             Err(e) => {
                 warn!(name = %question.name, ?transport, "upstream failed: {e}");
-                error_reply(&msg, rcode::SERVFAIL)
+                reply_to(&msg, rcode::SERVFAIL).to_bytes().ok()
             }
         }
+    }
+
+    /// The cache lock is never held across an `.await`, and a panic while
+    /// holding it cannot leave the map half-updated, so a poisoned lock is
+    /// safe to keep using.
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn blocked_reply(&self, query: &Message) -> Message {
+        let mut reply = reply_to(query, rcode::NOERROR);
+        match self.block_response {
+            BlockResponse::Nxdomain => reply.header.rcode = rcode::NXDOMAIN,
+            BlockResponse::NullIp => {
+                for q in &query.questions {
+                    let data = match q.qtype {
+                        rtype::A => RData::A(Ipv4Addr::UNSPECIFIED),
+                        rtype::AAAA => RData::Aaaa(Ipv6Addr::UNSPECIFIED),
+                        // Other types get an empty answer ("no such record").
+                        _ => continue,
+                    };
+                    reply.answers.push(Record {
+                        name: q.name.clone(),
+                        class: q.qclass,
+                        ttl: BLOCKED_TTL,
+                        data,
+                    });
+                }
+            }
+        }
+        reply
     }
 
     /// Sends the query from a fresh socket, so each query gets a new random
     /// source port (one of the defences against cache poisoning), and waits
     /// for a reply that matches it.
-    async fn forward_udp(&self, query: &[u8], msg: &Message) -> io::Result<Vec<u8>> {
+    async fn forward_udp(&self, query: &[u8], msg: &Message) -> io::Result<(Vec<u8>, Message)> {
         let local = if self.upstream.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
@@ -232,41 +296,50 @@ impl Forwarder {
         let mut buf = vec![0; MAX_MESSAGE];
         loop {
             let len = socket.recv(&mut buf).await?;
-            let response = &buf[..len];
-            if is_reply_to(response, msg) {
-                return Ok(response.to_vec());
+            let bytes = &buf[..len];
+            if let Some(response) = parse_reply(bytes, msg) {
+                return Ok((bytes.to_vec(), response));
             }
             // Possibly spoofed. Keep waiting for the real one until the timeout.
             debug!("ignoring an upstream reply that does not match the query");
         }
     }
 
-    async fn forward_tcp(&self, query: &[u8], msg: &Message) -> io::Result<Vec<u8>> {
+    async fn forward_tcp(&self, query: &[u8], msg: &Message) -> io::Result<(Vec<u8>, Message)> {
         let mut stream = TcpStream::connect(self.upstream).await?;
         write_frame(&mut stream, query).await?;
-        let response = read_frame(&mut stream)
+        let bytes = read_frame(&mut stream)
             .await?
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        if !is_reply_to(&response, msg) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reply does not match the query",
-            ));
-        }
-        Ok(response)
+        let response = parse_reply(&bytes, msg).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "reply does not match the query")
+        })?;
+        Ok((bytes, response))
     }
 }
 
-/// A valid response with the query's ID and the same question.
-fn is_reply_to(response: &[u8], query: &Message) -> bool {
-    Message::parse(response).is_ok_and(|r| {
-        r.header.qr && r.header.id == query.header.id && r.questions == query.questions
-    })
+/// The reply, if it is a valid response with the query's ID and question.
+fn parse_reply(bytes: &[u8], query: &Message) -> Option<Message> {
+    Message::parse(bytes)
+        .ok()
+        .filter(|r| r.header.qr && r.header.id == query.header.id && r.questions == query.questions)
 }
 
-/// A response with no records and the given rcode, echoing the question.
-fn error_reply(query: &Message, rcode: u8) -> Option<Vec<u8>> {
-    let reply = Message {
+/// The largest UDP response the client accepts: its EDNS payload size, or
+/// 512 bytes without EDNS (RFC 6891 section 6.2.3).
+fn udp_limit(query: &Message) -> usize {
+    query
+        .additionals
+        .iter()
+        .find(|r| r.data.rtype() == OPT)
+        .map_or(CLASSIC_UDP_LIMIT, |opt| {
+            usize::from(opt.class).max(CLASSIC_UDP_LIMIT)
+        })
+}
+
+/// An empty response to `query` with the given rcode, echoing the question.
+fn reply_to(query: &Message, rcode: u8) -> Message {
+    Message {
         header: Header {
             id: query.header.id,
             qr: true,
@@ -278,8 +351,7 @@ fn error_reply(query: &Message, rcode: u8) -> Option<Vec<u8>> {
         },
         questions: query.questions.clone(),
         ..Message::default()
-    };
-    reply.to_bytes().ok()
+    }
 }
 
 /// FORMERR for bytes that did not parse. Only answered when there is a whole
@@ -301,4 +373,33 @@ fn format_error(query: &[u8]) -> Option<Vec<u8>> {
         ..Message::default()
     };
     reply.to_bytes().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crivo_proto::Name;
+
+    fn query_with_opt(payload: Option<u16>) -> Message {
+        let mut q = Message::default();
+        if let Some(payload) = payload {
+            q.additionals.push(Record {
+                name: Name::root(),
+                class: payload,
+                ttl: 0,
+                data: RData::Unknown {
+                    rtype: OPT,
+                    data: vec![],
+                },
+            });
+        }
+        q
+    }
+
+    #[test]
+    fn udp_limit_follows_edns_with_a_512_byte_floor() {
+        assert_eq!(udp_limit(&query_with_opt(None)), 512);
+        assert_eq!(udp_limit(&query_with_opt(Some(1232))), 1232);
+        assert_eq!(udp_limit(&query_with_opt(Some(100))), 512);
+    }
 }

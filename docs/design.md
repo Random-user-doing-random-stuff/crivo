@@ -74,3 +74,45 @@ other queries.
   bounce traffic.
 - **TCP connections** can carry several queries in a row and are closed after
   10 seconds of silence, so idle clients can't hold connections open.
+
+## Blocking
+
+Lists are loaded into a `HashSet` of lowercase domains. To check a name such as
+`a.b.tracker.com`, Crivo looks up each of its suffixes in turn:
+`a.b.tracker.com`, `b.tracker.com`, `tracker.com`, `com`. A hit on any of them
+blocks the name. This is how one list entry covers every subdomain, and it
+costs at most one lookup per label (a name has at most 127 labels), no matter
+how many domains the lists hold.
+
+The allowlist is a second set checked against the same suffixes, and it always
+wins: allowing `cdn.tracker.com` while `tracker.com` is blocked lets
+`cdn.tracker.com` and `img.cdn.tracker.com` through, while `ads.tracker.com`
+stays blocked.
+
+Blocked queries are answered without contacting the upstream. The default
+answer is `0.0.0.0` (or `::` for AAAA) with a 60-second TTL. Apps fail fast on
+an unroutable address, while some retry aggressively on NXDOMAIN, and the short
+TTL means unblocking a domain takes effect within a minute.
+
+## Caching
+
+The cache maps (lowercase name, type, class) to the parsed upstream response.
+
+- **Lifetime.** An entry lives for the shortest TTL among its records, capped
+  at one day. Negative answers (NXDOMAIN, or NOERROR with no answer) live for
+  the smaller of the SOA record's TTL and its `minimum` field, as RFC 2308
+  describes. Errors, truncated answers and zero TTLs are not cached.
+- **Serving a hit.** The cached response is rewritten for the new query: its
+  ID, its question (keeping the client's exact capitalisation) and TTLs reduced
+  by the time already spent in the cache. The EDNS OPT record is left out when
+  the new query did not use EDNS, and it never counts as a TTL, because OPT
+  reuses that field for flags.
+- **UDP size.** A cached answer that is bigger than the client's UDP limit (its
+  EDNS payload size, or 512 bytes without EDNS) is not served from the cache.
+  The query goes to the upstream instead, which truncates the answer correctly
+  for that client.
+- **Size limit.** When the cache is full, expired entries are dropped first,
+  then the entry closest to expiring. This is a linear scan, which is fine at
+  home-network sizes (10,000 entries by default).
+- **Concurrency.** The cache sits behind a `Mutex`. The lock is only held for a
+  map lookup or insert, never while waiting on the network.
