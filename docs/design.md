@@ -272,3 +272,28 @@ when the network is quiet.
 client's UDP limit itself. Over TLS the full answer always arrives, so Crivo
 does the truncation: it sends the UDP client an empty answer with the TC bit,
 and the client retries over TCP, where it gets the whole answer.
+
+## Deployment
+
+**A static binary.** The Raspberry Pi build targets `aarch64-unknown-linux-musl`, so the
+binary is statically linked and runs on any 64-bit Pi OS regardless of its C library. The
+first build used the glibc target, and the build image linked against glibc 2.39, newer than
+the 2.36 in Raspberry Pi OS Bookworm: the binary would not have started on the Pi. A static
+musl binary removes that whole class of problem. SQLite, `ring` and the embedded dashboard are
+all compiled in.
+
+**systemd, never root.** `deploy/crivo.service` runs Crivo as a `DynamicUser`, a throwaway
+account systemd creates for the service. Its only privilege is `CAP_NET_BIND_SERVICE`, to bind
+port 53. The config is read from `/etc/crivo`, and the database and downloaded lists live in
+`/var/lib/crivo`, systemd's `StateDirectory`. The rest of the file system is read-only, and a
+system-call filter (`@system-service`, minus `@privileged`) plus `MemoryDenyWriteExecute`
+limit what a compromised process could do.
+
+Those last two can kill a program outright if they forbid a call it needs, so they were
+tested before the first deployment: the release binary ran as a user-level systemd service
+under the same filter, answered DNS over DNS-over-TLS, served the dashboard and downloaded the
+tracker data without being stopped.
+
+**File descriptors.** Crivo's own limits bound its worst case to about 610 open descriptors:
+512 forwards, 64 client TCP connections and 32 pooled TLS connections, plus a few fixed ones.
+That fits the usual default limit of 1,024, and the unit raises the limit to 4,096 for headroom.
