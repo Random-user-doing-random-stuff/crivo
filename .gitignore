@@ -5,3 +5,8 @@
 .unlazy/
 .unlazy-hook-state.json
 GATES.md
+
+# Query log databases
+*.db
+*.db-shm
+*.db-wal
