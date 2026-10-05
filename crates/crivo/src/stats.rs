@@ -229,7 +229,8 @@ pub fn device(
     let mut blocked = top_domains(conn, since, Some(client), true, limit)?;
     label_companies(&mut top, companies);
     label_companies(&mut blocked, companies);
-    let usage = usage(conn, since, now + 1, Some(client))?;
+    // Detailed log only, like the domain tables and chart next to it.
+    let usage = usage(conn, since, now + 1, Some(client), false)?;
     Ok(Some(DeviceDetail {
         top_domains: top,
         top_blocked: blocked,
@@ -272,13 +273,18 @@ pub fn top_domains(
 }
 
 /// Queries per (device, domain) in `[since, until)`, with how many were
-/// blocked, from both the detailed log and the per-day totals that older
-/// rows are rolled up into. Per-day totals count by whole UTC days.
+/// blocked, from the detailed log and, with `rollups`, also from the per-day
+/// totals that older rows are rolled up into.
+///
+/// Per-day totals only know the UTC day, so with `rollups` the window must
+/// start and end at UTC midnight (or at "now"); otherwise rolled-up rows from
+/// the hours before `since` would be counted in the window.
 fn usage(
     conn: &Connection,
     since: i64,
     until: i64,
     client: Option<&str>,
+    rollups: bool,
 ) -> rusqlite::Result<Vec<(String, String, i64, i64)>> {
     let mut stmt = conn.prepare_cached(
         "WITH rows (client, domain, n, b) AS (
@@ -286,15 +292,16 @@ fn usage(
              WHERE time >= ?1 AND time < ?2
              UNION ALL
              SELECT client, domain, count, blocked * count FROM daily_stats
-             WHERE day >= date(?1 / 1000, 'unixepoch') AND day < date(?2 / 1000, 'unixepoch')
+             WHERE ?5 AND day >= date(?1 / 1000, 'unixepoch') AND day < date(?2 / 1000, 'unixepoch')
          )
          SELECT client, domain, sum(n), sum(b) FROM rows
          WHERE ?3 IS NULL OR client = ?3
          GROUP BY client, domain",
     )?;
-    let rows = stmt.query_map(params![since, until, client, Outcome::Blocked as u8], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-    })?;
+    let rows = stmt.query_map(
+        params![since, until, client, Outcome::Blocked as u8, rollups],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
     rows.collect()
 }
 
@@ -357,7 +364,7 @@ pub fn companies(
     limit: usize,
 ) -> rusqlite::Result<Vec<CompanyCount>> {
     Ok(by_company(
-        &usage(conn, since, until, client)?,
+        &usage(conn, since, until, client, false)?,
         companies,
         limit,
     ))
@@ -378,7 +385,8 @@ fn totals(usage: &[(String, String, i64, i64)], companies: &Companies) -> Totals
     t
 }
 
-const WEEK_MS: i64 = 7 * 24 * HOUR_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+const WEEK_MS: i64 = 7 * DAY_MS;
 
 /// A device's privacy report for the 7 days up to `now`, compared with the
 /// 7 days before. Uses rolled-up history for days past retention.
@@ -388,9 +396,11 @@ pub fn report(
     now: i64,
     companies: &Companies,
 ) -> rusqlite::Result<Report> {
-    let start = now - WEEK_MS;
-    let this_week = usage(conn, start, now + 1, Some(client))?;
-    let last_week = usage(conn, start - WEEK_MS, start, Some(client))?;
+    // Weeks start at UTC midnight, the granularity of rolled-up history:
+    // this week is today plus the 6 days before it, last week the 7 before.
+    let start = now - now.rem_euclid(DAY_MS) - 6 * DAY_MS;
+    let this_week = usage(conn, start, now + 1, Some(client), true)?;
+    let last_week = usage(conn, start - WEEK_MS, start, Some(client), true)?;
     let name = conn
         .query_row(
             "SELECT name FROM devices WHERE client = ?1",
@@ -746,7 +756,8 @@ mod tests {
 
         let r = report(&conn, "192.168.1.23", NOW, &Companies::builtin()).unwrap();
         assert_eq!(r.name.as_deref(), Some("Living room TV"));
-        assert_eq!(r.end - r.start, WEEK_MS);
+        assert_eq!(r.start % DAY_MS, 0, "weeks start at UTC midnight");
+        assert!(r.end - r.start > 6 * DAY_MS && r.end - r.start <= WEEK_MS);
         assert_eq!(
             r.this_week,
             Totals {
@@ -772,5 +783,47 @@ mod tests {
         let empty = report(&conn, "10.0.0.99", NOW, &Companies::builtin()).unwrap();
         assert_eq!(empty.this_week, Totals::default());
         assert!(empty.companies.is_empty() && empty.name.is_none());
+    }
+
+    #[test]
+    fn rolled_up_rows_land_in_the_right_week() {
+        // NOW is 16:00 UTC. Rolled-up rows from 06:00 seven days ago belong to
+        // last week, not this one, even though they are less than 7 x 24 h old.
+        let conn = tracker_db();
+        assert_eq!(NOW % DAY_MS, 16 * HOUR_MS);
+        conn.execute(
+            "INSERT INTO daily_stats (day, client, domain, blocked, count)
+             VALUES (date((?1 - 7 * 86400000) / 1000, 'unixepoch'), '192.168.1.23', 'example.com', 0, 10)",
+            [NOW],
+        )
+        .unwrap();
+        let r = report(&conn, "192.168.1.23", NOW, &Companies::builtin()).unwrap();
+        assert_eq!(r.this_week.queries, 3, "only this week's raw rows");
+        assert_eq!(r.last_week.queries, 10);
+    }
+
+    #[test]
+    fn device_companies_ignore_rolled_up_history() {
+        let conn = tracker_db();
+        conn.execute(
+            "INSERT INTO daily_stats (day, client, domain, blocked, count)
+             VALUES (date(?1 / 1000, 'unixepoch'), '192.168.1.23', 'log.samsungacr.com', 1, 500)",
+            [NOW],
+        )
+        .unwrap();
+        let d = device(
+            &conn,
+            "192.168.1.23",
+            NOW - 24 * HOUR_MS,
+            NOW,
+            10,
+            &Companies::builtin(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            d.companies[0].queries, 3,
+            "same source as the tables beside it"
+        );
     }
 }

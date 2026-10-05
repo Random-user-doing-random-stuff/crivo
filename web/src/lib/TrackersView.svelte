@@ -1,13 +1,11 @@
 <script lang="ts">
   import { api, type CompanyCount } from './api'
   import CompanyList from './CompanyList.svelte'
-  import Credit from './Credit.svelte'
   import StatTiles from './StatTiles.svelte'
   import { count, percent } from './format'
   import { view } from './session.svelte'
 
   let rows = $state<CompanyCount[]>([])
-  let duckduckgo = $state(false)
   let loaded = $state(false)
   let error = $state('')
 
@@ -15,7 +13,6 @@
     try {
       const res = await api.companies(hours)
       rows = res.companies
-      duckduckgo = res.duckduckgo
       loaded = true
       error = ''
     } catch (e) {
@@ -50,7 +47,6 @@
         </span>
       </div>
       <CompanyList {rows} showDevices />
-      <Credit {duckduckgo} />
     </section>
   </div>
 {:else if !error}

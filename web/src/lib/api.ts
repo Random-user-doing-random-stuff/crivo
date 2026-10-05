@@ -131,6 +131,7 @@ export const api = {
     request<{ companies: CompanyCount[]; duckduckgo: boolean }>('GET', `/api/companies?hours=${hours}&limit=50`),
   report: (client: string) =>
     request<{ report: Report; duckduckgo: boolean }>('GET', `/api/devices/${enc(client)}/report`),
+  trackerData: () => request<{ duckduckgo: boolean }>('GET', '/api/tracker-data'),
   lists: () => request<Lists>('GET', '/api/lists'),
   addList: (url: string) => request<UrlList>('POST', '/api/lists', { url }),
   setListEnabled: (id: number, enabled: boolean) =>

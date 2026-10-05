@@ -3,6 +3,7 @@
   import DeviceView from './lib/DeviceView.svelte'
   import Devices from './lib/Devices.svelte'
   import ListsView from './lib/ListsView.svelte'
+  import Credit from './lib/Credit.svelte'
   import ReportView from './lib/ReportView.svelte'
   import TrackersView from './lib/TrackersView.svelte'
   import LiveView from './lib/LiveView.svelte'
@@ -22,6 +23,13 @@
     () => (session.status = 'in'),
     () => (session.status = 'out'),
   )
+
+  // Company names on every page may come from DuckDuckGo's data, which must
+  // be credited (CC BY-NC-SA); the footer does that on every page.
+  let duckduckgo = $state(false)
+  $effect(() => {
+    if (session.status === 'in') api.trackerData().then((d) => (duckduckgo = d.duckduckgo), () => {})
+  })
 
   // Theme: follow the system unless the viewer picked one. Remembered in
   // this browser only.
@@ -128,6 +136,9 @@
       {/key}
     {:else}
       <ListsView />
+    {/if}
+    {#if route.page !== 'report'}
+      <footer class="no-print"><Credit {duckduckgo} /></footer>
     {/if}
   </main>
 {/if}

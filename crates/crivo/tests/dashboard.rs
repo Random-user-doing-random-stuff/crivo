@@ -623,6 +623,9 @@ async fn companies_and_weekly_report_endpoints() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["companies"][0]["company"], "AppsFlyer");
 
+    let (_, _, data) = d.request(Method::GET, "/api/tracker-data", s, None).await;
+    assert_eq!(data["duckduckgo"], false);
+
     let (status, ..) = d
         .request(Method::GET, "/api/devices/nope/report", s, None)
         .await;

@@ -96,6 +96,12 @@ pub fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/top-blocked", get(top_blocked))
         .route("/api/feed", get(feed))
         .route("/api/companies", get(companies))
+        .route(
+            "/api/tracker-data",
+            get(|State(state): State<Arc<Dashboard>>| async move {
+                Json(json!({ "duckduckgo": state.companies.get().from_duckduckgo() }))
+            }),
+        )
         .route("/api/devices/{client}/report", get(report))
         .route("/api/lists", get(lists).post(add_list))
         .route("/api/lists/{id}", patch(update_list).delete(remove_list))
