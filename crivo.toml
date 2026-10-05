@@ -1,5 +1,5 @@
-# Crivo configuration. Every field is optional; apart from `blocklists`,
-# the values below are the defaults.
+# Crivo configuration. Every field is optional; apart from `blocklists` and
+# `database`, the values below are the defaults.
 
 # Where Crivo answers DNS queries, over both UDP and TCP.
 # Must be a loopback or private LAN address: Crivo refuses public addresses
@@ -26,3 +26,11 @@ block_response = "null_ip"
 
 # Maximum number of cached answers. 0 disables the cache.
 cache_size = 10000
+
+# SQLite file for the query log, relative to this file. Remove the line to
+# turn query logging off. (Default: no database.)
+database = "crivo.db"
+
+# Days individual queries are kept. Older ones are rolled up into per-day
+# counts per device and domain, then deleted.
+retention_days = 7

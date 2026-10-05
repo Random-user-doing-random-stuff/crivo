@@ -21,6 +21,7 @@ use tracing::{debug, warn};
 use crate::blocklist::Blocklist;
 use crate::cache::Cache;
 use crate::config::{BlockResponse, Config};
+use crate::storage::{Logger, Outcome, QueryLog, now_ms};
 
 /// Largest DNS message: the 16-bit length limit of TCP framing.
 const MAX_MESSAGE: usize = 65535;
@@ -47,7 +48,11 @@ pub struct Server {
 
 impl Server {
     /// Binds the UDP socket and TCP listener on the configured address.
-    pub async fn bind(config: &Config, blocklist: Blocklist) -> anyhow::Result<Self> {
+    pub async fn bind(
+        config: &Config,
+        blocklist: Blocklist,
+        logger: Logger,
+    ) -> anyhow::Result<Self> {
         let udp = UdpSocket::bind(config.listen)
             .await
             .with_context(|| format!("binding UDP {}", config.listen))?;
@@ -66,6 +71,7 @@ impl Server {
                 blocklist,
                 block_response: config.block_response,
                 cache: Mutex::new(Cache::new(config.cache_size)),
+                logger,
             }),
         })
     }
@@ -173,6 +179,7 @@ struct Resolver {
     blocklist: Blocklist,
     block_response: BlockResponse,
     cache: Mutex<Cache>,
+    logger: Logger,
 }
 
 impl Resolver {
@@ -201,13 +208,28 @@ impl Resolver {
         let [question] = msg.questions.as_slice() else {
             return reply_to(&msg, rcode::FORMERR).to_bytes().ok();
         };
-        let log = |outcome: &str| {
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            debug!(%client, name = %question.name, qtype = question.qtype, ?transport, elapsed_ms, "{outcome}");
+        let log = |outcome: Outcome| {
+            let elapsed = start.elapsed();
+            let event = match outcome {
+                Outcome::Forwarded => "forwarded",
+                Outcome::Cached => "cache hit",
+                Outcome::Blocked => "blocked",
+                Outcome::Failed => "upstream failed",
+            };
+            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+            debug!(%client, name = %question.name, qtype = question.qtype, ?transport, elapsed_ms, "{event}");
+            self.logger.record(QueryLog {
+                time: now_ms(),
+                client: client.ip(),
+                domain: domain_for_log(&question.name),
+                qtype: question.qtype,
+                outcome,
+                latency_us: u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX),
+            });
         };
 
         if self.blocklist.is_blocked(&question.name) {
-            log("blocked");
+            log(Outcome::Blocked);
             return self.blocked_reply(&msg).to_bytes().ok();
         }
 
@@ -222,7 +244,7 @@ impl Resolver {
             .and_then(|m| m.to_bytes().ok())
             .filter(|b| b.len() <= limit)
         {
-            log("cache hit");
+            log(Outcome::Cached);
             return Some(bytes);
         }
 
@@ -239,11 +261,12 @@ impl Resolver {
         match result {
             Ok((bytes, response)) => {
                 self.cache().insert(response, Instant::now());
-                log("forwarded");
+                log(Outcome::Forwarded);
                 Some(bytes)
             }
             Err(e) => {
                 warn!(name = %question.name, ?transport, "upstream failed: {e}");
+                log(Outcome::Failed);
                 reply_to(&msg, rcode::SERVFAIL).to_bytes().ok()
             }
         }
@@ -315,6 +338,15 @@ impl Resolver {
             io::Error::new(io::ErrorKind::InvalidData, "reply does not match the query")
         })?;
         Ok((bytes, response))
+    }
+}
+
+/// Lowercase without the trailing dot, as people write domains.
+fn domain_for_log(name: &crivo_proto::Name) -> String {
+    let text = name.to_string().to_ascii_lowercase();
+    match text.strip_suffix('.') {
+        Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+        _ => text,
     }
 }
 
@@ -394,6 +426,15 @@ mod tests {
             });
         }
         q
+    }
+
+    #[test]
+    fn log_domains_are_lowercase_without_trailing_dot() {
+        assert_eq!(
+            domain_for_log(&Name::from_ascii("WWW.Example.COM").unwrap()),
+            "www.example.com"
+        );
+        assert_eq!(domain_for_log(&Name::root()), ".");
     }
 
     #[test]
