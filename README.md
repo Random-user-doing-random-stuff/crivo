@@ -19,7 +19,7 @@ companies are behind them.
 |---|---|---|
 | 1 | Protocol (`crivo-proto`) | Done |
 | 2 | Forwarding server | Done |
-| 3 | Blocking and cache | |
+| 3 | Blocking and cache | Done |
 | 4 | Storage | |
 | 5 | Dashboard | |
 | 6 | Extras: live feed, company reports, DNS-over-TLS | |
@@ -32,6 +32,7 @@ crates/
   crivo-proto/   DNS message parser and serializer. Pure: no I/O.
   crivo/         The server: UDP and TCP listeners, forwarding.
 crivo.toml       Working config for development.
+lists/           Starter blocklist.
 fuzz/            cargo-fuzz target for crivo-proto.
 docs/design.md   Design notes.
 ```
@@ -47,6 +48,7 @@ In another terminal:
 ```sh
 dig -p 5300 @127.0.0.1 example.com          # over UDP
 dig -p 5300 @127.0.0.1 example.com +tcp     # over TCP
+dig -p 5300 @127.0.0.1 www.doubleclick.net  # blocked: 0.0.0.0
 ```
 
 Development uses port 5300 because `systemd-resolved` already owns port 53.
@@ -54,13 +56,29 @@ Set `RUST_LOG=crivo=debug` to log every query with its latency.
 
 ### Configuration
 
-`crivo.toml` (every field is optional; these are the defaults):
+`crivo.toml` (every field is optional; apart from `blocklists`, these are
+the defaults):
 
 ```toml
-listen = "127.0.0.1:5300"     # UDP and TCP
+listen = "127.0.0.1:5300"           # UDP and TCP
 upstream = "1.1.1.1:53"
 upstream_timeout_ms = 2000
+blocklists = ["lists/starter.txt"]  # hosts-format files, relative to crivo.toml
+allowlist = []                      # e.g. ["cdn.tracker.com"]
+block_response = "null_ip"          # or "nxdomain"
+cache_size = 10000                  # answers; 0 disables the cache
 ```
+
+**Blocking.** Blocklists use the hosts format (`0.0.0.0 ads.example.com`) or
+one domain per line, so most public lists work as they are. Blocking a domain
+blocks all its subdomains. The allowlist wins over every blocklist, for the
+allowed domain and its subdomains. Blocked `A`/`AAAA` queries get `0.0.0.0`/`::`
+(`null_ip`), which apps give up on immediately, or `NXDOMAIN` if you prefer.
+
+**Cache.** Answers are cached for their shortest TTL (at most a day), and the
+TTLs a client sees count down while an answer sits in the cache. "No such
+domain" answers are cached for as long as the zone's SOA record allows.
+Errors and truncated answers are never cached.
 
 Crivo refuses to listen on a public address or on `0.0.0.0`, so it can never
 become an open resolver. On the LAN, use the machine's private address, such
