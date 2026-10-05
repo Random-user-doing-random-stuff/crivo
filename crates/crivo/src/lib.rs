@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod blocklist;
 pub mod cache;
+pub mod companies;
 pub mod config;
 pub mod dashboard;
 pub mod lists;

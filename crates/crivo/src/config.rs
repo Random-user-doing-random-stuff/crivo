@@ -31,6 +31,9 @@ pub struct Config {
     /// Days individual queries are kept before being rolled up into daily
     /// counts and deleted.
     pub retention_days: u32,
+    /// Download DuckDuckGo's tracker lists to tell which company is behind
+    /// a domain. Off: only Crivo's small built-in list is used.
+    pub tracker_companies: bool,
     pub dashboard: DashboardConfig,
 }
 
@@ -75,6 +78,7 @@ impl Default for Config {
             cache_size: 10_000,
             database: None,
             retention_days: 7,
+            tracker_companies: true,
             dashboard: DashboardConfig::default(),
         }
     }

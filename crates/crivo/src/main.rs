@@ -6,9 +6,11 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use crivo::auth;
 use crivo::blocklist::{Blocklist, LiveBlocklist};
+use crivo::companies::{self, Companies};
 use crivo::config::Config;
 use crivo::dashboard::{self, Dashboard};
 use crivo::lists::Lists;
+use crivo::live::Live;
 use crivo::server::Server;
 use crivo::storage::Logger;
 use tokio::net::TcpListener;
@@ -68,6 +70,18 @@ async fn main() -> anyhow::Result<()> {
     };
     info!(domains = live.get().len(), "blocklist loaded");
 
+    // Which company is behind a domain: saved DuckDuckGo data if present,
+    // refreshed in the background; otherwise the built-in list.
+    let company_data = match &lists {
+        Some(lists) if config.tracker_companies => {
+            let dir = lists.downloads_dir().to_path_buf();
+            let live = Live::new(companies::load_saved(&dir));
+            tokio::spawn(companies::refresh_forever(live.clone(), dir));
+            live
+        }
+        _ => Live::new(Companies::builtin()),
+    };
+
     let server = Server::bind(&config, live, logger.clone()).await?;
     info!(listen = %server.local_addr()?, upstream = %config.upstream, "crivo is running");
 
@@ -84,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
                 config.retention_days,
                 lists.clone(),
                 logger.clone(),
+                company_data,
             );
             tokio::spawn(async move {
                 if let Err(e) = dashboard::serve(listener, state).await {
