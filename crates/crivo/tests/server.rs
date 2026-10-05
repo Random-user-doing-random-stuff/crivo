@@ -117,7 +117,7 @@ async fn fake_upstream(behaviour: Upstream) -> (SocketAddr, Arc<AtomicUsize>) {
 fn test_config(upstream: SocketAddr) -> Config {
     Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream,
+        upstream: crivo::upstream::Upstream::Plain(upstream),
         upstream_timeout_ms: 300,
         ..Config::default()
     }

@@ -24,7 +24,7 @@ companies are behind them.
 | 3 | Blocking and cache | Done |
 | 4 | Storage | Done |
 | 5 | Dashboard (core complete) | Done |
-| 6 | Extras: live feed, company reports, DNS-over-TLS | Live feed, company reports done |
+| 6 | Extras: live feed, company reports, DNS-over-TLS | Done |
 | 7 | Deploy on a Raspberry Pi | |
 
 ## Layout
@@ -65,7 +65,7 @@ the defaults):
 
 ```toml
 listen = "127.0.0.1:5300"           # UDP and TCP
-upstream = "1.1.1.1:53"
+upstream = "1.1.1.1:53"             # or "tls://1.1.1.1:853#cloudflare-dns.com"
 upstream_timeout_ms = 2000
 blocklists = ["lists/starter.txt"]  # hosts-format files, relative to crivo.toml
 allowlist = []                      # e.g. ["cdn.tracker.com"]
@@ -74,6 +74,13 @@ cache_size = 10000                  # answers; 0 disables the cache
 database = "crivo.db"               # query log, relative to crivo.toml; omit to disable
 retention_days = 7                  # then rolled up into daily counts
 ```
+
+**Encrypted upstream.** With `upstream = "tls://1.1.1.1:853#cloudflare-dns.com"`,
+every forwarded query goes to the upstream over DNS-over-TLS (RFC 7858), so
+your ISP can't read or tamper with your lookups. The part after `#` is the
+name the server's certificate must match, checked against the system's
+trusted certificates. Connections are kept open and reused, so after the
+first handshake an encrypted lookup costs about as much as a plain one.
 
 **Blocking.** Blocklists use the hosts format (`0.0.0.0 ads.example.com`) or
 one domain per line, so most public lists work as they are. Blocking a domain
@@ -95,19 +102,23 @@ answer; see the load test below.
 
 ## Load test
 
-`cargo run --release -p crivo --example loadtest` starts a fake upstream and
-Crivo in one process and sends 51,200 UDP queries from 64 concurrent clients.
+`cargo run --release -p crivo --example loadtest` starts a fake upstream
+(plain UDP, or DNS-over-TLS with a self-signed certificate) and Crivo in one
+process, and sends 51,200 UDP queries from 64 concurrent clients.
 Nothing leaves localhost. On a Ryzen 7 5800X:
 
 | Mode | Queries/s | p50 | p99 | Cache hit rate | Logged |
 |---|---:|---:|---:|---:|---:|
-| cache off, logging off | 114,570 | 548 µs | 1,003 µs | 0% | - |
-| cache off, logging on | 111,311 | 556 µs | 1,101 µs | 0% | 51,200 |
-| cache on, logging off | 338,865 | 133 µs | 682 µs | 87.4% | - |
-| cache on, logging on | 303,235 | 147 µs | 836 µs | 87.5% | 51,200 |
+| cache off, logging off | 112,829 | 551 µs | 1,081 µs | 0% | - |
+| cache off, logging on | 108,159 | 565 µs | 1,128 µs | 0% | 51,200 |
+| cache on, logging off | 316,683 | 138 µs | 889 µs | 87.5% | - |
+| cache on, logging on | 282,842 | 157 µs | 836 µs | 87.6% | 51,200 |
+| DNS-over-TLS, cache off | 157,056 | 335 µs | 1,407 µs | 0% | - |
+| DNS-over-TLS, cache on | 369,863 | 137 µs | 700 µs | 91.1% | - |
 
-Logging every query to SQLite costs about 8 µs at the median and loses
-nothing. The load test fails if logging pushes p50 or p99 past a set
+Logging every query to SQLite costs about 14 µs at the median and loses
+nothing. Uncached DNS-over-TLS is even faster than plain UDP here, because it
+reuses open connections instead of opening a new socket for each query. The load test fails if logging pushes p50 or p99 past a set
 tolerance, or if any answered query is missing from the database.
 
 Crivo refuses to listen on a public address or on `0.0.0.0`, so it can never

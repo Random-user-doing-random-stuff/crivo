@@ -24,6 +24,7 @@ use crate::blocklist::LiveBlocklist;
 use crate::cache::Cache;
 use crate::config::{BlockResponse, Config};
 use crate::storage::{Logger, Outcome, QueryLog, now_ms};
+use crate::upstream::UpstreamClient;
 
 /// Largest DNS message: the 16-bit length limit of TCP framing.
 const MAX_MESSAGE: usize = 65535;
@@ -75,12 +76,24 @@ impl Server {
         blocklist: LiveBlocklist,
         logger: Logger,
     ) -> anyhow::Result<Self> {
+        let upstream = UpstreamClient::from_config(&config.upstream)?;
+        Self::bind_with_upstream(config, blocklist, logger, upstream).await
+    }
+
+    /// Like [`Server::bind`], with the upstream client given; used by tests
+    /// to trust a self-signed DNS-over-TLS server.
+    pub async fn bind_with_upstream(
+        config: &Config,
+        blocklist: LiveBlocklist,
+        logger: Logger,
+        upstream: UpstreamClient,
+    ) -> anyhow::Result<Self> {
         let (udp, tcp) = bind_pair(config.listen).await?;
         Ok(Self {
             udp,
             tcp,
             resolver: Arc::new(Resolver {
-                upstream: config.upstream,
+                upstream,
                 timeout: config.upstream_timeout(),
                 blocklist,
                 block_response: config.block_response,
@@ -268,7 +281,9 @@ async fn serve_tcp_connection(
 
 /// Reads one length-prefixed message (RFC 1035 section 4.2.2). `None` means
 /// the peer closed the connection between messages.
-async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn read_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0; 2];
     match stream.read_exact(&mut len).await {
         Ok(_) => {}
@@ -280,7 +295,10 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<
     Ok(Some(msg))
 }
 
-async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), msg: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    msg: &[u8],
+) -> io::Result<()> {
     let len = u16::try_from(msg.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     let mut frame = Vec::with_capacity(msg.len() + 2);
     frame.extend_from_slice(&len.to_be_bytes());
@@ -289,7 +307,7 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), msg: &[u8]) -> io::
 }
 
 struct Resolver {
-    upstream: SocketAddr,
+    upstream: UpstreamClient,
     timeout: Duration,
     blocklist: LiveBlocklist,
     block_response: BlockResponse,
@@ -378,9 +396,23 @@ impl Resolver {
         };
 
         let forward = async {
-            match transport {
-                Transport::Udp => self.forward_udp(query, &msg).await,
-                Transport::Tcp => self.forward_tcp(query, &msg).await,
+            match (&self.upstream, transport) {
+                (UpstreamClient::Plain(addr), Transport::Udp) => {
+                    self.forward_udp(*addr, query, &msg).await
+                }
+                (UpstreamClient::Plain(addr), Transport::Tcp) => {
+                    self.forward_tcp(*addr, query, &msg).await
+                }
+                // DNS-over-TLS carries both UDP and TCP clients' queries.
+                (UpstreamClient::Tls(tls), _) => {
+                    let bytes = tls
+                        .exchange(query, |b| parse_reply(b, &msg).is_some())
+                        .await?;
+                    let response = parse_reply(&bytes, &msg).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "reply does not match the query")
+                    })?;
+                    Ok((bytes, response))
+                }
             }
         };
         let result = match timeout(self.timeout, forward).await {
@@ -389,12 +421,32 @@ impl Resolver {
         };
         match result {
             Ok((bytes, response)) => {
+                let rcode = response.header.rcode;
+                let opt = response
+                    .additionals
+                    .iter()
+                    .find(|r| r.data.rtype() == OPT)
+                    .cloned();
                 // Answers to CD ("checking disabled") queries skipped DNSSEC
                 // validation, so they must not be served to other clients.
                 if msg.header.z & 1 == 0 {
                     self.cache().insert(response, Instant::now());
                 }
                 log(Outcome::Forwarded);
+                // An answer that came over TLS can be bigger than this UDP
+                // client accepts; tell it to retry over TCP, as a plain
+                // upstream would have.
+                if let Transport::Udp = transport
+                    && bytes.len() > udp_limit(&msg)
+                {
+                    let mut truncated = reply_to(&msg, rcode);
+                    truncated.header.tc = true;
+                    // EDNS clients must get the OPT record back (RFC 6891).
+                    if msg.additionals.iter().any(|r| r.data.rtype() == OPT) {
+                        truncated.additionals.extend(opt);
+                    }
+                    return truncated.to_bytes().ok();
+                }
                 Some(bytes)
             }
             Err(e) => {
@@ -439,15 +491,20 @@ impl Resolver {
     /// Sends the query from a fresh socket, so each query gets a new random
     /// source port (one of the defences against cache poisoning), and waits
     /// for a reply that matches it.
-    async fn forward_udp(&self, query: &[u8], msg: &Message) -> io::Result<(Vec<u8>, Message)> {
-        let local = if self.upstream.is_ipv4() {
+    async fn forward_udp(
+        &self,
+        upstream: SocketAddr,
+        query: &[u8],
+        msg: &Message,
+    ) -> io::Result<(Vec<u8>, Message)> {
+        let local = if upstream.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let socket = UdpSocket::bind(local).await?;
         // A connected socket only receives datagrams from the upstream address.
-        socket.connect(self.upstream).await?;
+        socket.connect(upstream).await?;
         socket.send(query).await?;
         let mut buf = vec![0; MAX_MESSAGE];
         loop {
@@ -461,8 +518,13 @@ impl Resolver {
         }
     }
 
-    async fn forward_tcp(&self, query: &[u8], msg: &Message) -> io::Result<(Vec<u8>, Message)> {
-        let mut stream = TcpStream::connect(self.upstream).await?;
+    async fn forward_tcp(
+        &self,
+        upstream: SocketAddr,
+        query: &[u8],
+        msg: &Message,
+    ) -> io::Result<(Vec<u8>, Message)> {
+        let mut stream = TcpStream::connect(upstream).await?;
         write_frame(&mut stream, query).await?;
         let bytes = read_frame(&mut stream)
             .await?

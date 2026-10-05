@@ -11,6 +11,7 @@ pub mod live;
 pub mod server;
 pub mod stats;
 pub mod storage;
+pub mod upstream;
 
 /// Selects `ring` as the TLS crypto backend for outgoing HTTPS (blocklist
 /// downloads). `ring` cross-compiles to the Raspberry Pi with just a C

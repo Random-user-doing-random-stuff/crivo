@@ -7,7 +7,10 @@
 # Development uses port 5300 because systemd-resolved already owns port 53.
 listen = "127.0.0.1:5300"
 
-# Where queries that are not blocked are forwarded.
+# Where queries that are not blocked are forwarded. For DNS-over-TLS, use
+# "tls://ADDRESS:853#CERTIFICATE-NAME", e.g.
+#   upstream = "tls://1.1.1.1:853#cloudflare-dns.com"
+#   upstream = "tls://9.9.9.9:853#dns.quad9.net"
 upstream = "1.1.1.1:53"
 
 # How long to wait for the upstream before answering SERVFAIL.

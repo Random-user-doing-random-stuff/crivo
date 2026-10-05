@@ -245,3 +245,30 @@ statistics read per-device, per-domain counts from a `UNION ALL` of the
 detailed log and the per-day totals. Each query is in exactly one of the two,
 so nothing is counted twice; the only cost is that rolled-up days count by
 whole UTC days.
+
+## DNS-over-TLS
+
+With a `tls://` upstream, every forwarded query (from UDP and TCP clients
+alike) goes to the upstream over TLS on port 853, using the same 2-byte
+length framing as DNS over TCP (RFC 7858). Certificates are checked against
+the system's trusted roots via `rustls-platform-verifier`, and the server
+must present a certificate for the configured name. TLS uses rustls with the
+`ring` backend, the same one as blocklist downloads, so cross-compiling to
+the Raspberry Pi only needs a C compiler.
+
+**Connection reuse.** A TLS handshake costs far more than a query, so open
+connections are kept in a small pool and reused. Each connection carries one
+query at a time, so an answer always belongs to the query just sent; no
+query-ID matching across connections is needed. If the server has closed an
+idle connection in the meantime, the query is retried once on a new one.
+
+The pool size was measured, not guessed. With 64 load-test clients, keeping
+8 idle connections left p99 near 5 ms, because most forwards paid a fresh
+handshake; 32 brings it to about 1.4 ms. Connections are only opened when a
+burst needs them, and servers close idle ones, so a bigger pool costs nothing
+when the network is quiet.
+
+**Big answers.** A plain UDP upstream truncates answers that don't fit the
+client's UDP limit itself. Over TLS the full answer always arrives, so Crivo
+does the truncation: it sends the UDP client an empty answer with the TC bit,
+and the client retries over TCP, where it gets the whole answer.

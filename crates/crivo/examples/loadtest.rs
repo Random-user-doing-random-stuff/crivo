@@ -1,6 +1,7 @@
 //! Load test: starts a fake upstream and Crivo in this process, fires UDP
 //! queries at Crivo from many concurrent clients, and reports throughput and
-//! latency with the cache and query logging each on or off.
+//! latency with the cache and query logging each on or off, and with a
+//! DNS-over-TLS upstream (a local TLS server with a self-signed certificate).
 //!
 //! Nothing leaves localhost, so this never loads a real resolver.
 //!
@@ -19,9 +20,13 @@ use crivo::blocklist::LiveBlocklist;
 use crivo::config::Config;
 use crivo::server::Server;
 use crivo::storage::Logger;
+use crivo::upstream::{TlsUpstream, Upstream, UpstreamClient};
 use crivo_proto::{Header, Message, Name, Question, RData, Record, class, rtype};
-use tokio::net::UdpSocket;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 
 /// Total queries; a multiple of `CLIENTS` so every client sends the same number.
 const QUERIES: usize = 51_200;
@@ -34,6 +39,8 @@ struct Mode {
     name: &'static str,
     cache: bool,
     logging: bool,
+    /// Forward over DNS-over-TLS instead of plain UDP.
+    tls: bool,
 }
 
 struct Report {
@@ -51,35 +58,52 @@ struct Report {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (upstream, upstream_queries) = fake_upstream().await?;
+    let tls_upstream = fake_tls_upstream(upstream_queries.clone()).await?;
     let modes = [
         Mode {
             name: "cache off, logging off",
             cache: false,
             logging: false,
+            tls: false,
         },
         Mode {
             name: "cache off, logging on",
             cache: false,
             logging: true,
+            tls: false,
         },
         Mode {
             name: "cache on,  logging off",
             cache: true,
             logging: false,
+            tls: false,
         },
         Mode {
             name: "cache on,  logging on",
             cache: true,
             logging: true,
+            tls: false,
+        },
+        Mode {
+            name: "DoT, cache off",
+            cache: false,
+            logging: false,
+            tls: true,
+        },
+        Mode {
+            name: "DoT, cache on",
+            cache: true,
+            logging: false,
+            tls: true,
         },
     ];
 
     // Warm up sockets, allocator and CPU frequency before measuring.
-    run(modes[0], upstream, &upstream_queries).await?;
+    run(modes[0], upstream, &tls_upstream, &upstream_queries).await?;
 
     let mut reports = Vec::new();
     for mode in modes {
-        reports.push(run(mode, upstream, &upstream_queries).await?);
+        reports.push(run(mode, upstream, &tls_upstream, &upstream_queries).await?);
     }
 
     println!("{QUERIES} UDP queries, {CLIENTS} concurrent clients, {NAMES} distinct names\n");
@@ -132,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
 async fn run(
     mode: Mode,
     upstream: SocketAddr,
+    tls: &(SocketAddr, CertificateDer<'static>),
     upstream_queries: &AtomicUsize,
 ) -> anyhow::Result<Report> {
     let dir = std::env::temp_dir().join(format!("crivo-loadtest-{}", std::process::id()));
@@ -146,14 +171,29 @@ async fn run(
 
     let config = Config {
         listen: "127.0.0.1:0".parse()?,
-        upstream,
+        upstream: Upstream::Plain(upstream),
         cache_size: if mode.cache { 10_000 } else { 0 },
         ..Config::default()
     };
     // With logging on, also attach a live-feed viewer that never reads, the
     // worst case for the dashboard's feed: it must not slow DNS down.
     let _stalled_viewer = mode.logging.then(|| logger.subscribe());
-    let server = Server::bind(&config, LiveBlocklist::default(), logger.clone()).await?;
+    let upstream_client = if mode.tls {
+        UpstreamClient::Tls(Arc::new(TlsUpstream::with_root(
+            tls.0,
+            "dns.test",
+            tls.1.clone(),
+        )?))
+    } else {
+        UpstreamClient::Plain(upstream)
+    };
+    let server = Server::bind_with_upstream(
+        &config,
+        LiveBlocklist::default(),
+        logger.clone(),
+        upstream_client,
+    )
+    .await?;
     let addr = server.local_addr()?;
     let task = tokio::spawn(server.run());
 
@@ -266,34 +306,87 @@ async fn fake_upstream() -> anyhow::Result<(SocketAddr, Arc<AtomicUsize>)> {
                 continue;
             };
             counter.fetch_add(1, Ordering::SeqCst);
-            let answers = query
-                .questions
-                .iter()
-                .map(|q| Record {
-                    name: q.name.clone(),
-                    class: class::IN,
-                    ttl: 300,
-                    data: RData::A(Ipv4Addr::new(192, 0, 2, 1)),
-                })
-                .collect();
-            let reply = Message {
-                header: Header {
-                    id: query.header.id,
-                    qr: true,
-                    rd: query.header.rd,
-                    ra: true,
-                    ..Header::default()
-                },
-                questions: query.questions,
-                answers,
-                ..Message::default()
-            };
-            if let Ok(bytes) = reply.to_bytes() {
+            let reply = reply_to(query);
+            if let Some(bytes) = reply {
                 let _ = socket.send_to(&bytes, from).await;
             }
         }
     });
     Ok((addr, count))
+}
+
+/// An answer with one A record, 192.0.2.1.
+fn reply_to(query: Message) -> Option<Vec<u8>> {
+    let answers = query
+        .questions
+        .iter()
+        .map(|q| Record {
+            name: q.name.clone(),
+            class: class::IN,
+            ttl: 300,
+            data: RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+        })
+        .collect();
+    Message {
+        header: Header {
+            id: query.header.id,
+            qr: true,
+            rd: query.header.rd,
+            ra: true,
+            ..Header::default()
+        },
+        questions: query.questions,
+        answers,
+        ..Message::default()
+    }
+    .to_bytes()
+    .ok()
+}
+
+/// A DNS-over-TLS upstream with a self-signed certificate for `dns.test`.
+/// Returns its address and the certificate to trust.
+async fn fake_tls_upstream(
+    count: Arc<AtomicUsize>,
+) -> anyhow::Result<(SocketAddr, CertificateDer<'static>)> {
+    crivo::install_crypto_provider();
+    let key = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()])?;
+    let cert = key.cert.der().clone();
+    let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()));
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], private)?;
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, count) = (acceptor.clone(), count.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                while let Ok(len) = tls.read_u16().await {
+                    let mut buf = vec![0; usize::from(len)];
+                    if tls.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let Some(reply) = Message::parse(&buf).ok().and_then(reply_to) else {
+                        return;
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let mut frame = u16::try_from(reply.len())
+                        .unwrap_or(0)
+                        .to_be_bytes()
+                        .to_vec();
+                    frame.extend_from_slice(&reply);
+                    if tls.write_all(&frame).await.is_err() || tls.flush().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Ok((addr, cert))
 }
 
 /// Waits for the writer thread to catch up, up to 10 seconds.
