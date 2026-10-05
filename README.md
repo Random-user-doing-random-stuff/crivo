@@ -17,7 +17,7 @@ companies are behind them.
 
 | # | Milestone | State |
 |---|---|---|
-| 1 | Protocol (`crivo-proto`) | In progress |
+| 1 | Protocol (`crivo-proto`) | Done |
 | 2 | Forwarding server | |
 | 3 | Blocking and cache | |
 | 4 | Storage | |
