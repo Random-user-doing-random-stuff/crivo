@@ -34,3 +34,10 @@ database = "crivo.db"
 # Days individual queries are kept. Older ones are rolled up into per-day
 # counts per device and domain, then deleted.
 retention_days = 7
+
+# Web dashboard. It is off until a password hash is set. Generate one with
+# `crivo hash-password` and keep it out of version control: copy this file
+# to crivo.local.toml (git-ignored) and run `crivo crivo.local.toml`.
+[dashboard]
+listen = "127.0.0.1:8080"
+# password_hash = "$argon2id$v=19$..."

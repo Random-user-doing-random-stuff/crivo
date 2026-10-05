@@ -31,6 +31,26 @@ pub struct Config {
     /// Days individual queries are kept before being rolled up into daily
     /// counts and deleted.
     pub retention_days: u32,
+    pub dashboard: DashboardConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardConfig {
+    /// Address and port of the web dashboard.
+    pub listen: SocketAddr,
+    /// Argon2 hash of the admin password, from `crivo hash-password`. The
+    /// dashboard is off until this is set.
+    pub password_hash: Option<String>,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+            password_hash: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -55,6 +75,7 @@ impl Default for Config {
             cache_size: 10_000,
             database: None,
             retention_days: 7,
+            dashboard: DashboardConfig::default(),
         }
     }
 }
@@ -83,6 +104,18 @@ impl Config {
                  so Crivo cannot be used as an open resolver",
                 config.listen.ip()
             );
+        }
+        if !is_local(config.dashboard.listen.ip()) {
+            bail!(
+                "refusing to serve the dashboard on {}: use a loopback or private LAN address",
+                config.dashboard.listen.ip()
+            );
+        }
+        if let Some(hash) = &config.dashboard.password_hash {
+            crate::auth::check_hash(hash)?;
+            if config.database.is_none() {
+                bail!("the dashboard needs a database: set `database` in the config");
+            }
         }
         if config.upstream_timeout_ms == 0 {
             bail!("upstream_timeout_ms must be greater than 0");
@@ -206,6 +239,37 @@ mod tests {
             [dir.join("ads.txt"), PathBuf::from("/etc/abs.txt")]
         );
         assert_eq!(config.database, Some(dir.join("data/crivo.db")));
+    }
+
+    #[test]
+    fn dashboard_section_is_validated() {
+        let hash = crate::auth::hash_password("pw").unwrap();
+        let ok = format!(
+            "database = \"crivo.db\"\n[dashboard]\nlisten = \"192.168.1.2:8080\"\npassword_hash = \"{hash}\""
+        );
+        let config = Config::parse(&ok).unwrap();
+        assert_eq!(
+            config.dashboard.password_hash.as_deref(),
+            Some(hash.as_str())
+        );
+
+        let no_db = format!("[dashboard]\npassword_hash = \"{hash}\"");
+        assert!(
+            Config::parse(&no_db)
+                .unwrap_err()
+                .to_string()
+                .contains("needs a database")
+        );
+        let bad_hash = "database = \"x.db\"\n[dashboard]\npassword_hash = \"hunter2\"";
+        assert!(Config::parse(bad_hash).is_err());
+        let public = "[dashboard]\nlisten = \"0.0.0.0:8080\"";
+        assert!(
+            Config::parse(public)
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to serve")
+        );
+        assert_eq!(Config::parse("").unwrap().dashboard.password_hash, None);
     }
 
     #[test]

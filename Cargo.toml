@@ -5,3 +5,10 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+
+# Argon2 is deliberately expensive; unoptimized it takes seconds per hash,
+# which makes debug builds and tests painfully slow.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
