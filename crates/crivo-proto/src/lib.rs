@@ -21,7 +21,7 @@ mod name;
 mod record;
 mod wire;
 
-pub use header::Header;
+pub use header::{Header, rcode};
 pub use message::{Message, Question};
 pub use name::Name;
 pub use record::{RData, Record, class, rtype};

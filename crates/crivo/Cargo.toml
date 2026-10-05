@@ -4,3 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+anyhow = "1.0.104"
+crivo-proto = { version = "0.1.0", path = "../crivo-proto" }
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+toml = "1.1.6"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
