@@ -1,0 +1,88 @@
+# Crivo
+
+Crivo is a home network DNS filter written in Rust. It blocks trackers and ads
+and shows, per device, which trackers each device talks to and which
+companies are behind them.
+
+*Crivo* is Portuguese for "sieve".
+
+## How it differs from Pi-hole and AdGuard Home
+
+- **The DNS protocol is implemented from scratch** following RFC 1035, with no
+  DNS library in production code. It is tested against
+  [hickory-proto](https://crates.io/crates/hickory-proto) and fuzzed.
+- **The focus is a per-device privacy report**, not just a block counter.
+
+## Status
+
+| # | Milestone | State |
+|---|---|---|
+| 1 | Protocol (`crivo-proto`) | In progress |
+| 2 | Forwarding server | |
+| 3 | Blocking and cache | |
+| 4 | Storage | |
+| 5 | Dashboard | |
+| 6 | Extras: live feed, company reports, DNS-over-TLS | |
+| 7 | Deploy on a Raspberry Pi | |
+
+## Layout
+
+```
+crates/
+  crivo-proto/   DNS message parser and serializer. Pure: no I/O.
+  crivo/         The server binary.
+fuzz/            cargo-fuzz target for crivo-proto.
+docs/design.md   Design notes.
+```
+
+## crivo-proto
+
+`crivo-proto` turns bytes into a `Message` and back:
+
+```rust
+use crivo_proto::Message;
+
+let query = Message::parse(&bytes)?;          // never panics, on any input
+for q in &query.questions {
+    println!("{} type {}", q.name, q.qtype);
+}
+let wire: Vec<u8> = query.to_bytes()?;        // names are compressed
+```
+
+It covers the header, questions, resource records and name compression.
+A, AAAA, CNAME, NS, PTR, MX, TXT and SOA records are decoded. Every other type
+(including the EDNS OPT record) passes through untouched as raw bytes.
+
+How it is tested:
+
+- **Unit tests** for every public function, including malformed input:
+  truncation at every byte, pointer loops, forward pointers, oversized labels
+  and names, and counts that claim more records than the message holds.
+- **Round-trip tests**: 20,000 generated messages survive
+  serialize → parse unchanged. Mutated and random bytes never panic.
+- **Differential tests**: the same bytes go to both crivo-proto and
+  hickory-proto, and the results must agree. hickory must also read our
+  serialized output as the same message.
+- **Fuzzing** with cargo-fuzz: arbitrary bytes, with the round trip checked
+  whenever parsing succeeds.
+- **Lints**: `unwrap`, `expect`, `panic!` and slice indexing are denied in the
+  library code by Clippy.
+
+## Development
+
+Requires Rust stable.
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Fuzzing needs a nightly toolchain, `cargo-fuzz` and a C++ compiler (on
+Fedora, `gcc-c++`):
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz
+cargo +nightly fuzz run parse fuzz/corpus/parse fuzz/seeds -- -max_total_time=60
+```
