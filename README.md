@@ -251,6 +251,10 @@ DNS-over-TLS with a self-signed certificate. Nothing leaves the machine. On a Ry
     Security Policy.
   - No secrets are committed: the password hash lives only in your local config, which on
     the Pi is root-only and reaches the service as a systemd credential.
+  - The dashboard speaks plain HTTP. On a home network you trust, that's fine. If you don't
+    trust every device on it, set the dashboard's `listen` to `127.0.0.1:8080` and reach it
+    through an SSH tunnel: `ssh -L 8080:127.0.0.1:8080 <user>@<pi-hostname>.local`, then
+    open `http://localhost:8080`.
 - **Privacy.**
   - Detailed query logs are kept for `retention_days`, then rolled up into daily totals.
   - With DNS-over-TLS, your ISP sees none of your lookups.
