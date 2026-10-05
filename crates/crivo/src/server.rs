@@ -15,6 +15,7 @@ use anyhow::Context;
 use crivo_proto::{Header, Message, RData, Record, rcode, rtype};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
@@ -25,8 +26,16 @@ use crate::storage::{Logger, Outcome, QueryLog, now_ms};
 
 /// Largest DNS message: the 16-bit length limit of TCP framing.
 const MAX_MESSAGE: usize = 65535;
-/// A TCP client that sends nothing for this long is disconnected.
+/// A TCP client that sends nothing, or reads nothing, for this long is
+/// disconnected.
 const TCP_IDLE: Duration = Duration::from_secs(10);
+/// TCP connections served at once. More are closed straight away, so one
+/// client can't use up the process's file descriptors and break DNS for
+/// everyone.
+pub const MAX_TCP_CONNECTIONS: usize = 128;
+/// UDP queries being answered at once (each forward needs its own socket).
+/// Queries beyond this are dropped; clients retry.
+const MAX_UDP_IN_FLIGHT: usize = 1024;
 /// UDP payload limit for clients that do not advertise one with EDNS.
 const CLASSIC_UDP_LIMIT: usize = 512;
 /// TTL of blocked answers. Short, so unblocking a domain takes effect soon.
@@ -90,6 +99,7 @@ impl Server {
 
 async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     let mut buf = vec![0; MAX_MESSAGE];
+    let in_flight = Arc::new(Semaphore::new(MAX_UDP_IN_FLIGHT));
     loop {
         let (len, client) = match socket.recv_from(&mut buf).await {
             Ok(received) => received,
@@ -98,11 +108,14 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 continue;
             }
         };
+        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+            debug!(%client, "too many UDP queries in flight; dropping one");
+            continue;
+        };
         let query = buf[..len].to_vec();
         let (socket, resolver) = (socket.clone(), resolver.clone());
-        // ponytail: one task per query with no cap; add a semaphore if a
-        // flood on the LAN ever becomes a real concern.
         tokio::spawn(async move {
+            let _permit = permit;
             if let Some(response) = resolver.handle(&query, client, Transport::Udp).await
                 && let Err(e) = socket.send_to(&response, client).await
             {
@@ -113,6 +126,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
 }
 
 async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
+    let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
     loop {
         let (stream, client) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -123,8 +137,14 @@ async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
                 continue;
             }
         };
+        // Dropping `stream` without a permit closes the connection.
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            debug!(%client, "too many TCP connections; closing one");
+            continue;
+        };
         let resolver = resolver.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = serve_tcp_connection(stream, client, &resolver).await {
                 debug!(%client, "TCP connection ended: {e}");
             }
@@ -146,7 +166,12 @@ async fn serve_tcp_connection(
             Ok(Err(e)) => return Err(e),
         };
         if let Some(response) = resolver.handle(&query, client, Transport::Tcp).await {
-            write_frame(&mut stream, &response).await?;
+            // A client that stops reading would otherwise hold the
+            // connection forever.
+            match timeout(TCP_IDLE, write_frame(&mut stream, &response)).await {
+                Ok(written) => written?,
+                Err(_) => return Ok(()),
+            }
         }
     }
 }

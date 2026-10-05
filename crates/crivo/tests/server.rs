@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crivo::blocklist::{Blocklist, LiveBlocklist};
 use crivo::config::{BlockResponse, Config};
-use crivo::server::Server;
+use crivo::server::{MAX_TCP_CONNECTIONS, Server};
 use crivo::storage::Logger;
 use crivo_proto::{Header, Message, Name, Question, RData, Record, class, rcode, rtype};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -500,4 +500,49 @@ async fn answered_queries_are_logged_to_sqlite_with_their_outcome() {
         .unwrap();
     assert_eq!(client, "127.0.0.1");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn tcp_connections_beyond_the_cap_are_closed() {
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+
+    // Fill every slot with idle connections, proving each one is served.
+    let mut held = Vec::new();
+    for id in 0..MAX_TCP_CONNECTIONS {
+        let mut stream = TcpStream::connect(server).await.unwrap();
+        let id = u16::try_from(id).unwrap();
+        write_frame(&mut stream, &query(id, "example.com").to_bytes().unwrap()).await;
+        assert_eq!(
+            Message::parse(&read_frame(&mut stream).await)
+                .unwrap()
+                .header
+                .id,
+            id
+        );
+        held.push(stream);
+    }
+
+    // One more is closed without an answer.
+    let mut extra = TcpStream::connect(server).await.unwrap();
+    let _ = extra.write_all(&[0, 12]).await;
+    let mut byte = [0u8; 1];
+    let closed = timeout(Duration::from_secs(2), extra.read(&mut byte)).await;
+    assert!(
+        matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+        "extra connection must be closed: {closed:?}"
+    );
+
+    // Freeing a slot lets a new connection in.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    write_frame(&mut stream, &query(7, "example.com").to_bytes().unwrap()).await;
+    assert_eq!(
+        Message::parse(&read_frame(&mut stream).await)
+            .unwrap()
+            .header
+            .id,
+        7
+    );
 }

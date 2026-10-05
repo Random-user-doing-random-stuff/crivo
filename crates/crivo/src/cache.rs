@@ -142,10 +142,14 @@ fn records_mut(m: &mut Message) -> impl Iterator<Item = &mut Record> {
 ///
 /// Positive answers live as long as their shortest TTL. Negative answers
 /// (NXDOMAIN, or NOERROR with no answer) live as long as the SOA in the
-/// authority section allows (RFC 2308 section 5). Errors, truncated answers
-/// and negative answers without an SOA are not cached.
+/// authority section allows (RFC 2308 section 5). Errors, truncated answers,
+/// answers to CD queries and negative answers without an SOA are not cached.
 fn cache_ttl(response: &Message) -> Option<Duration> {
-    if response.header.tc || response.questions.len() != 1 {
+    // CD ("checking disabled") answers skipped DNSSEC validation upstream;
+    // serving one from the cache would hand unvalidated data to clients
+    // that asked for validation.
+    let checking_disabled = response.header.z & 1 != 0;
+    if response.header.tc || checking_disabled || response.questions.len() != 1 {
         return None;
     }
     let ttl = match response.header.rcode {
@@ -333,6 +337,13 @@ mod tests {
         let mut truncated = answer("example.com", &[300]);
         truncated.header.tc = true;
         assert_eq!(cache_ttl(&truncated), None);
+
+        let mut checking_disabled = answer("example.com", &[300]);
+        checking_disabled.header.z = 0b001; // CD
+        assert_eq!(cache_ttl(&checking_disabled), None);
+        let mut authentic = answer("example.com", &[300]);
+        authentic.header.z = 0b010; // AD is fine to cache
+        assert_eq!(cache_ttl(&authentic), Some(secs(300)));
 
         assert_eq!(cache_ttl(&answer("example.com", &[0])), None);
         assert_eq!(
