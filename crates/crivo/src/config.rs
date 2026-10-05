@@ -1,7 +1,7 @@
 //! The TOML configuration file.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -16,6 +16,25 @@ pub struct Config {
     pub upstream: SocketAddr,
     /// How long to wait for the upstream before answering SERVFAIL.
     pub upstream_timeout_ms: u64,
+    /// Hosts-format files of domains to block. Relative paths are relative
+    /// to the config file.
+    pub blocklists: Vec<PathBuf>,
+    /// Domains (and their subdomains) that are never blocked.
+    pub allowlist: Vec<String>,
+    /// What a blocked query gets back.
+    pub block_response: BlockResponse,
+    /// Maximum number of cached answers. 0 disables the cache.
+    pub cache_size: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockResponse {
+    /// 0.0.0.0 for A queries, :: for AAAA, and no records for other types.
+    /// Apps fail fast on these without retrying.
+    NullIp,
+    /// "This domain does not exist".
+    Nxdomain,
 }
 
 impl Default for Config {
@@ -24,6 +43,10 @@ impl Default for Config {
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 5300)),
             upstream: SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
             upstream_timeout_ms: 2000,
+            blocklists: Vec::new(),
+            allowlist: Vec::new(),
+            block_response: BlockResponse::NullIp,
+            cache_size: 10_000,
         }
     }
 }
@@ -32,7 +55,13 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("in config file {}", path.display()))
+        let mut config =
+            Self::parse(&text).with_context(|| format!("in config file {}", path.display()))?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        for list in &mut config.blocklists {
+            *list = dir.join(&list);
+        }
+        Ok(config)
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
@@ -93,9 +122,12 @@ mod tests {
     }
 
     #[test]
-    fn the_repository_config_is_valid() {
-        let text = include_str!("../../../crivo.toml");
-        assert!(Config::parse(text).is_ok());
+    fn the_repository_config_and_its_blocklists_load() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crivo.toml");
+        let config = Config::load(&path).unwrap();
+        let list =
+            crate::blocklist::Blocklist::load(&config.blocklists, &config.allowlist).unwrap();
+        assert!(!list.is_empty());
     }
 
     #[test]
@@ -123,6 +155,38 @@ mod tests {
                 "{addr}"
             );
         }
+    }
+
+    #[test]
+    fn parses_blocking_and_cache_fields() {
+        let config = Config::parse(
+            r#"
+            blocklists = ["lists/ads.txt"]
+            allowlist = ["safe.example.com"]
+            block_response = "nxdomain"
+            cache_size = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.blocklists, [PathBuf::from("lists/ads.txt")]);
+        assert_eq!(config.allowlist, ["safe.example.com"]);
+        assert_eq!(config.block_response, BlockResponse::Nxdomain);
+        assert_eq!(config.cache_size, 0);
+        assert!(Config::parse("block_response = \"refused\"").is_err());
+    }
+
+    #[test]
+    fn load_resolves_blocklists_relative_to_the_config_file() {
+        let dir = std::env::temp_dir().join(format!("crivo-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crivo.toml");
+        std::fs::write(&path, "blocklists = [\"ads.txt\", \"/etc/abs.txt\"]").unwrap();
+        let config = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            config.blocklists,
+            [dir.join("ads.txt"), PathBuf::from("/etc/abs.txt")]
+        );
     }
 
     #[test]
