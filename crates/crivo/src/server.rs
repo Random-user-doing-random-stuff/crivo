@@ -6,8 +6,9 @@
 //! and that retry is forwarded over TCP too, so large answers get through
 //! without Crivo having to handle truncation itself.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,10 @@ const TCP_IDLE: Duration = Duration::from_secs(10);
 /// client can't use up the process's file descriptors and break DNS for
 /// everyone.
 pub const MAX_TCP_CONNECTIONS: usize = 64;
+/// TCP connections one client address may hold at once, so a single device
+/// can't take every slot and lock the others out of DNS over TCP (the
+/// fallback for answers too big for UDP).
+pub const MAX_TCP_PER_CLIENT: usize = 8;
 /// UDP queries being answered at once (each forward needs its own socket).
 /// Queries beyond this are dropped; clients retry.
 ///
@@ -144,8 +149,51 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     }
 }
 
+/// Open TCP connections per client address.
+#[derive(Default)]
+struct PerClient(Mutex<HashMap<IpAddr, usize>>);
+
+/// One client's claim on a connection; gives it back when dropped.
+struct ClientSlot {
+    clients: Arc<PerClient>,
+    ip: IpAddr,
+}
+
+impl PerClient {
+    fn try_take(self: &Arc<Self>, ip: IpAddr) -> Option<ClientSlot> {
+        let mut open = self.lock();
+        let n = open.entry(ip).or_insert(0);
+        if *n >= MAX_TCP_PER_CLIENT {
+            return None;
+        }
+        *n += 1;
+        Some(ClientSlot {
+            clients: self.clone(),
+            ip,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        // Each update is one increment or decrement; a poisoned map is intact.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut open = self.clients.lock();
+        if let Some(n) = open.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
 async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
     let connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let clients = Arc::new(PerClient::default());
     loop {
         let (stream, client) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -156,14 +204,18 @@ async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
                 continue;
             }
         };
-        // Dropping `stream` without a permit closes the connection.
+        // Dropping `stream` without a slot closes the connection.
+        let Some(slot) = clients.try_take(client.ip()) else {
+            debug!(%client, "too many TCP connections from this client; closing one");
+            continue;
+        };
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             debug!(%client, "too many TCP connections; closing one");
             continue;
         };
         let resolver = resolver.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let _held = (slot, permit);
             if let Err(e) = serve_tcp_connection(stream, client, &resolver).await {
                 debug!(%client, "TCP connection ended: {e}");
             }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crivo::blocklist::{Blocklist, LiveBlocklist};
 use crivo::config::{BlockResponse, Config};
-use crivo::server::{MAX_TCP_CONNECTIONS, Server};
+use crivo::server::{MAX_TCP_CONNECTIONS, MAX_TCP_PER_CLIENT, Server};
 use crivo::storage::Logger;
 use crivo_proto::{Header, Message, Name, Question, RData, Record, class, rcode, rtype};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -507,49 +507,67 @@ async fn answered_queries_are_logged_to_sqlite_with_their_outcome() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[tokio::test]
-async fn tcp_connections_beyond_the_cap_are_closed() {
-    let (upstream, _) = fake_upstream(Upstream::Answers).await;
-    let server = crivo(upstream).await;
+/// Connects from a given loopback address, to act as a separate device.
+async fn connect_from(ip: [u8; 4], server: SocketAddr) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from((ip, 0))).unwrap();
+    socket.connect(server).await.unwrap()
+}
 
-    // Fill every slot with idle connections, proving each one is served.
-    let mut held = Vec::new();
-    for id in 0..MAX_TCP_CONNECTIONS {
-        let mut stream = TcpStream::connect(server).await.unwrap();
-        let id = u16::try_from(id).unwrap();
-        write_frame(&mut stream, &query(id, "example.com").to_bytes().unwrap()).await;
-        assert_eq!(
-            Message::parse(&read_frame(&mut stream).await)
-                .unwrap()
-                .header
-                .id,
-            id
-        );
-        held.push(stream);
-    }
-
-    // One more is closed without an answer.
-    let mut extra = TcpStream::connect(server).await.unwrap();
-    let _ = extra.write_all(&[0, 12]).await;
-    let mut byte = [0u8; 1];
-    let closed = timeout(Duration::from_secs(2), extra.read(&mut byte)).await;
-    assert!(
-        matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
-        "extra connection must be closed: {closed:?}"
-    );
-
-    // Freeing a slot lets a new connection in.
-    drop(held.pop());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut stream = TcpStream::connect(server).await.unwrap();
-    write_frame(&mut stream, &query(7, "example.com").to_bytes().unwrap()).await;
+/// Opens a connection and proves it is served by answering a query on it.
+async fn served(ip: [u8; 4], server: SocketAddr, id: u16) -> TcpStream {
+    let mut stream = connect_from(ip, server).await;
+    write_frame(&mut stream, &query(id, "example.com").to_bytes().unwrap()).await;
     assert_eq!(
         Message::parse(&read_frame(&mut stream).await)
             .unwrap()
             .header
             .id,
-        7
+        id
     );
+    stream
+}
+
+async fn is_closed(mut stream: TcpStream) -> bool {
+    let _ = stream.write_all(&[0, 12]).await;
+    let mut byte = [0u8; 1];
+    matches!(
+        timeout(Duration::from_secs(2), stream.read(&mut byte)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+#[tokio::test]
+async fn one_client_cannot_take_every_tcp_slot() {
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+    let mut held = Vec::new();
+    for id in 0..MAX_TCP_PER_CLIENT {
+        held.push(served([127, 0, 0, 2], server, u16::try_from(id).unwrap()).await);
+    }
+    assert!(is_closed(connect_from([127, 0, 0, 2], server).await).await);
+    // Another device is still served.
+    served([127, 0, 0, 3], server, 99).await;
+    // Closing one of the first client's connections gives it a slot back.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    served([127, 0, 0, 2], server, 100).await;
+}
+
+#[tokio::test]
+async fn tcp_connections_beyond_the_global_cap_are_closed() {
+    let (upstream, _) = fake_upstream(Upstream::Answers).await;
+    let server = crivo(upstream).await;
+    // Fill every slot from enough devices to stay under the per-client cap.
+    let mut held = Vec::new();
+    for i in 0..MAX_TCP_CONNECTIONS {
+        let device = u8::try_from(10 + i / MAX_TCP_PER_CLIENT).unwrap();
+        held.push(served([127, 0, 0, device], server, u16::try_from(i).unwrap()).await);
+    }
+    assert!(is_closed(connect_from([127, 0, 0, 200], server).await).await);
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    served([127, 0, 0, 200], server, 7).await;
 }
 
 #[tokio::test]
