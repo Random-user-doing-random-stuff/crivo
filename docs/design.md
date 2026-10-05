@@ -116,3 +116,32 @@ The cache maps (lowercase name, type, class) to the parsed upstream response.
   home-network sizes (10,000 entries by default).
 - **Concurrency.** The cache sits behind a `Mutex`. The lock is only held for a
   map lookup or insert, never while waiting on the network.
+
+## Keeping logging off the hot path
+
+The task answering a query never touches the database. It builds a small
+`QueryLog` value and hands it to `Logger::record`, which calls `try_send` on a
+bounded channel (10,000 entries). `try_send` never waits: if the channel is
+full, the entry is dropped and counted, and the writer reports the count in a
+warning. A DNS answer is never held up by storage.
+
+A dedicated OS thread owns the only write connection. It blocks on the
+channel, and when an entry arrives it also takes everything else already
+queued (up to 1,000) and writes them all in one transaction. Under light load
+that is one row per transaction; under heavy load batches grow on their own,
+with no timer and no added delay.
+
+SQLite runs in WAL mode with `synchronous = NORMAL`. Commits don't wait for
+fsync, and the dashboard can read through its own connection while the
+writer writes. A power cut can lose the last moments of logs but cannot
+corrupt the database.
+
+Once an hour (and at startup) the writer rolls rows older than
+`retention_days` into `daily_stats` (day, client, domain, blocked, count) and
+deletes them, both in one transaction. The privacy report keeps its per-device
+totals without keeping a full history of every lookup.
+
+`rusqlite` with its `bundled` feature was chosen over `sqlx`: the writer is a
+single blocking thread anyway, so an async driver adds nothing, and the
+bundled SQLite keeps Crivo a single binary that cross-compiles to the
+Raspberry Pi without depending on the system's SQLite.

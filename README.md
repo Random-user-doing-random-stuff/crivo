@@ -20,7 +20,7 @@ companies are behind them.
 | 1 | Protocol (`crivo-proto`) | Done |
 | 2 | Forwarding server | Done |
 | 3 | Blocking and cache | Done |
-| 4 | Storage | |
+| 4 | Storage | Done |
 | 5 | Dashboard | |
 | 6 | Extras: live feed, company reports, DNS-over-TLS | |
 | 7 | Deploy on a Raspberry Pi | |
@@ -67,6 +67,8 @@ blocklists = ["lists/starter.txt"]  # hosts-format files, relative to crivo.toml
 allowlist = []                      # e.g. ["cdn.tracker.com"]
 block_response = "null_ip"          # or "nxdomain"
 cache_size = 10000                  # answers; 0 disables the cache
+database = "crivo.db"               # query log, relative to crivo.toml; omit to disable
+retention_days = 7                  # then rolled up into daily counts
 ```
 
 **Blocking.** Blocklists use the hosts format (`0.0.0.0 ads.example.com`) or
@@ -79,6 +81,30 @@ allowed domain and its subdomains. Blocked `A`/`AAAA` queries get `0.0.0.0`/`::`
 TTLs a client sees count down while an answer sits in the cache. "No such
 domain" answers are cached for as long as the zone's SOA record allows.
 Errors and truncated answers are never cached.
+
+**Query log.** Every answered query is stored in SQLite (`queries` table):
+time, client IP, domain, record type, outcome (forwarded, cached, blocked or
+failed) and latency. After `retention_days`, individual rows are rolled up
+into per-day counts per device and domain (`daily_stats`) and deleted, so
+detailed browsing history does not pile up. Writing never delays a DNS
+answer; see the load test below.
+
+## Load test
+
+`cargo run --release -p crivo --example loadtest` starts a fake upstream and
+Crivo in one process and sends 51,200 UDP queries from 64 concurrent clients.
+Nothing leaves localhost. On a Ryzen 7 5800X:
+
+| Mode | Queries/s | p50 | p99 | Cache hit rate | Logged |
+|---|---:|---:|---:|---:|---:|
+| cache off, logging off | 114,570 | 548 µs | 1,003 µs | 0% | - |
+| cache off, logging on | 111,311 | 556 µs | 1,101 µs | 0% | 51,200 |
+| cache on, logging off | 338,865 | 133 µs | 682 µs | 87.4% | - |
+| cache on, logging on | 303,235 | 147 µs | 836 µs | 87.5% | 51,200 |
+
+Logging every query to SQLite costs about 8 µs at the median and loses
+nothing. The load test fails if logging pushes p50 or p99 past a set
+tolerance, or if any answered query is missing from the database.
 
 Crivo refuses to listen on a public address or on `0.0.0.0`, so it can never
 become an open resolver. On the LAN, use the machine's private address, such
