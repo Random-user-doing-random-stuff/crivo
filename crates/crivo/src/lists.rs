@@ -50,6 +50,9 @@ pub struct Lists {
     downloads: PathBuf,
     live: LiveBlocklist,
     http: reqwest::Client,
+    /// Held for a whole rebuild, so two rebuilds can't overlap and the
+    /// slower one can't swap in a list built from older settings.
+    rebuilding: tokio::sync::Mutex<()>,
 }
 
 impl Lists {
@@ -77,12 +80,14 @@ impl Lists {
             downloads,
             live,
             http,
+            rebuilding: tokio::sync::Mutex::new(()),
         })
     }
 
     // ponytail: dashboard requests open a short-lived connection and run
     // their small queries on the async thread; move them to spawn_blocking
-    // if they ever get slow. List parsing, which is slow, already is.
+    // if they ever get slow. Parsing and writing lists, which is slow, runs
+    // on blocking threads.
     fn conn(&self) -> anyhow::Result<Connection> {
         storage::open(&self.db)
     }
@@ -94,6 +99,7 @@ impl Lists {
     /// Re-reads every source and swaps the result into the server. Returns
     /// the number of blocked domains.
     pub async fn rebuild(&self) -> anyhow::Result<usize> {
+        let _rebuilding = self.rebuilding.lock().await;
         let mut files = self.config_files.clone();
         let enabled = self.url_lists()?.into_iter().filter(|l| l.enabled);
         // Lists that have never downloaded successfully have no file yet.
@@ -237,14 +243,10 @@ impl Lists {
     /// Fetches `url` (size-capped), checks it contains domains, and writes
     /// it in place atomically. The outcome is recorded on the list's row.
     async fn download(&self, id: i64, url: &str) -> anyhow::Result<()> {
-        let result = self.fetch(url).await;
+        let result = self.fetch(url, self.file_for(id)).await;
         let conn = self.conn()?;
         match &result {
-            Ok((text, domains)) => {
-                let path = self.file_for(id);
-                let tmp = path.with_extension("tmp");
-                std::fs::write(&tmp, text)?;
-                std::fs::rename(&tmp, &path)?;
+            Ok(domains) => {
                 conn.execute(
                     "UPDATE blocklists SET domains = ?2, updated_at = ?3, error = NULL WHERE id = ?1",
                     params![id, i64::try_from(*domains)?, now_ms()],
@@ -261,8 +263,9 @@ impl Lists {
         result.map(|_| ())
     }
 
-    /// The list's text and how many domains it holds.
-    async fn fetch(&self, url: &str) -> anyhow::Result<(String, usize)> {
+    /// Downloads the list to `path` and returns how many domains it holds.
+    /// The file is only replaced, atomically, if the download is a valid list.
+    async fn fetch(&self, url: &str, path: PathBuf) -> anyhow::Result<usize> {
         let mut response = self.http.get(url).send().await?.error_for_status()?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -271,12 +274,19 @@ impl Lists {
             }
             body.extend_from_slice(&chunk);
         }
-        let text = String::from_utf8_lossy(&body).into_owned();
-        let domains = Blocklist::default().add_hosts(&text);
-        if domains == 0 {
-            bail!("no domains found; is this a hosts-format or domain-per-line list?");
-        }
-        Ok((text, domains))
+        // Parsing and writing tens of megabytes takes a while on a Pi; keep it
+        // off the async threads that answer DNS.
+        tokio::task::spawn_blocking(move || {
+            let domains = Blocklist::default().add_hosts(&String::from_utf8_lossy(&body));
+            if domains == 0 {
+                bail!("no domains found; is this a hosts-format or domain-per-line list?");
+            }
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, &body)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(domains)
+        })
+        .await?
     }
 
     pub fn allowlist(&self) -> anyhow::Result<Vec<AllowEntry>> {

@@ -22,6 +22,7 @@ use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use crate::auth::{self, LoginLimiter, SESSION_TTL, Sessions};
@@ -31,6 +32,8 @@ use crate::storage::{self, now_ms};
 
 const COOKIE: &str = "crivo_session";
 const HOUR_MS: i64 = 3_600_000;
+/// Password checks allowed to run at the same time.
+const MAX_CONCURRENT_VERIFIES: usize = 2;
 
 /// The built frontend. Missing until `npm run build` has run in `web/`; the
 /// dashboard then explains how to build it instead of failing to compile.
@@ -46,6 +49,7 @@ pub struct Dashboard {
     lists: Arc<Lists>,
     sessions: Sessions,
     limiter: LoginLimiter,
+    verify_permits: Semaphore,
 }
 
 impl Dashboard {
@@ -62,6 +66,7 @@ impl Dashboard {
             lists,
             sessions: Sessions::default(),
             limiter: LoginLimiter::default(),
+            verify_permits: Semaphore::new(MAX_CONCURRENT_VERIFIES),
         })
     }
 }
@@ -195,7 +200,7 @@ async fn login(
     Json(body): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     let ip: IpAddr = peer.ip();
-    if let Err(wait) = state.limiter.check(ip, Instant::now()) {
+    if let Err(wait) = state.limiter.attempt(ip, Instant::now()) {
         let mut response = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             format!(
@@ -209,13 +214,21 @@ async fn login(
         }
         return Ok(response);
     }
-    // Argon2 is deliberately slow; keep it off the async threads.
-    let hash = state.password_hash.clone();
-    let ok = tokio::task::spawn_blocking(move || auth::verify_password(&hash, &body.password))
-        .await
-        .map_err(ApiError::internal)?;
+    // Argon2 is deliberately slow and uses about 19 MiB per check. Run it off
+    // the async threads, and only a couple at a time, so a flood of logins
+    // queues up instead of exhausting memory.
+    let ok = {
+        let _permit = state
+            .verify_permits
+            .acquire()
+            .await
+            .map_err(ApiError::internal)?;
+        let hash = state.password_hash.clone();
+        tokio::task::spawn_blocking(move || auth::verify_password(&hash, &body.password))
+            .await
+            .map_err(ApiError::internal)?
+    };
     if !ok {
-        state.limiter.failed(ip, Instant::now());
         warn!(%ip, "failed dashboard login");
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong password"));
     }
