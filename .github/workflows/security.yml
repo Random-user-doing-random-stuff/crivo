@@ -1,23 +1,58 @@
 name: Security Review
 
-permissions:
-  pull-requests: write  # Needed for leaving PR comments
-  contents: read
+# Reviews every pull request for security problems with Claude Code, using a
+# Claude subscription (CLAUDE_CODE_OAUTH_TOKEN, from `claude setup-token`)
+# instead of a pay-as-you-go API key. Findings are posted as PR comments.
+# If Claude cannot run (expired token, usage limit), this job fails instead
+# of passing silently.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write # to post review comments
 
 jobs:
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
+          fetch-depth: 1
 
-      - uses: anthropics/claude-code-security-review@0c6a49f1fa56a1d472575da86a94dbc1edb78eda # main
+      - uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1
         with:
-          comment-pr: true
-          claude-api-key: ${{ secrets.CLAUDE_API_KEY }}
-          claude-model: claude-opus-5-5
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            You are reviewing a pull request to Crivo, a home-network DNS filter
+            written in Rust. Read the PR diff with `gh pr diff` and review ONLY the
+            changes in it, for security. Context:
+
+            - crates/crivo-proto parses untrusted DNS packets from the network: it
+              must never panic, loop forever, or allocate without bound.
+            - The DNS server must never become an open resolver and never runs as root.
+            - The dashboard (axum + Svelte) uses Argon2 password hashes, session
+              cookies, and downloads blocklists from user-supplied URLs.
+            - Query logs are personal data: who looked up what, and when.
+
+            Look for: memory-safety or panic paths on untrusted input, denial of
+            service, injection (SQL, HTML/XSS, header, log), authentication or session
+            flaws, CSRF, SSRF, path traversal, secrets committed to the repo,
+            privacy leaks, and unsafe defaults.
+
+            Report only real, exploitable problems with a concrete attack scenario.
+            No style comments, no speculative "consider adding" notes.
+            - For each finding, leave an inline comment on the exact line with a
+              severity (high, medium or low), the scenario, and a suggested fix.
+            - Finish with one summary comment using `gh pr comment`: the number of
+              findings by severity, or "No security issues found." if there are none.
+          claude_args: |
+            --model claude-opus-5-5
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
