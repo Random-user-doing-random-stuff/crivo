@@ -18,7 +18,7 @@ companies are behind them.
 | # | Milestone | State |
 |---|---|---|
 | 1 | Protocol (`crivo-proto`) | Done |
-| 2 | Forwarding server | |
+| 2 | Forwarding server | Done |
 | 3 | Blocking and cache | |
 | 4 | Storage | |
 | 5 | Dashboard | |
@@ -30,10 +30,42 @@ companies are behind them.
 ```
 crates/
   crivo-proto/   DNS message parser and serializer. Pure: no I/O.
-  crivo/         The server binary.
+  crivo/         The server: UDP and TCP listeners, forwarding.
+crivo.toml       Working config for development.
 fuzz/            cargo-fuzz target for crivo-proto.
 docs/design.md   Design notes.
 ```
+
+## Quick start
+
+```sh
+cargo run --release -p crivo -- crivo.toml
+```
+
+In another terminal:
+
+```sh
+dig -p 5300 @127.0.0.1 example.com          # over UDP
+dig -p 5300 @127.0.0.1 example.com +tcp     # over TCP
+```
+
+Development uses port 5300 because `systemd-resolved` already owns port 53.
+Set `RUST_LOG=crivo=debug` to log every query with its latency.
+
+### Configuration
+
+`crivo.toml` (every field is optional; these are the defaults):
+
+```toml
+listen = "127.0.0.1:5300"     # UDP and TCP
+upstream = "1.1.1.1:53"
+upstream_timeout_ms = 2000
+```
+
+Crivo refuses to listen on a public address or on `0.0.0.0`, so it can never
+become an open resolver. On the LAN, use the machine's private address, such
+as `192.168.1.10:53`. It also refuses to run as root: port 53 is meant to be
+bound with `CAP_NET_BIND_SERVICE`.
 
 ## crivo-proto
 

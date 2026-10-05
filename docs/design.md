@@ -49,3 +49,28 @@ allowed to contain compressed names (RFC 3597 section 4).
 `Header` holds only the ID and flags. The four section counts are derived
 from the section lengths when serializing, so they can never disagree with
 the data.
+
+## Forwarding
+
+Each query is handled in its own task, so a slow upstream never holds up
+other queries.
+
+- **Same transport both ways.** A UDP query is forwarded over UDP and a TCP
+  query over TCP. If an answer is too big for UDP, the upstream sets the
+  truncation (TC) bit, the client retries over TCP, and that retry is
+  forwarded over TCP. Crivo never has to truncate anything itself.
+- **The original bytes are forwarded.** The client's query, including its
+  EDNS options, goes upstream untouched, and the upstream's reply comes back
+  untouched. Crivo parses both to validate them, not to rebuild them.
+- **Replies must match.** A reply is accepted only if it has the query's ID
+  and the same question. Each UDP query is sent from a fresh socket, so it
+  gets a new random source port. A spoofed reply would have to guess both the
+  port and the ID, and one that doesn't match is ignored while Crivo keeps
+  waiting for the real reply.
+- **Failures are answered, not dropped.** A malformed query gets FORMERR, an
+  opcode other than QUERY gets NOTIMP, and an upstream timeout or error gets
+  SERVFAIL. Bytes too short to hold a header, and messages that are
+  themselves responses, get no reply at all, so Crivo can't be used to
+  bounce traffic.
+- **TCP connections** can carry several queries in a row and are closed after
+  10 seconds of silence, so idle clients can't hold connections open.
